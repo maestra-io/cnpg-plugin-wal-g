@@ -55,6 +55,7 @@ var (
 	s3WriteAvailabilityMetricName          = buildFqName("s3_write_availability")
 	backupDeletionRetainedByLockMetricName = buildFqName("backup_deletion_retained_by_lock")
 	backupDeletionFailingMetricName        = buildFqName("backup_deletion_failing")
+	walRestoreTimeoutsMetricName           = buildFqName("wal_restore_timeouts_total")
 )
 
 func (m MetricsServerImplementation) GetCapabilities(
@@ -131,6 +132,12 @@ func (m MetricsServerImplementation) Define(
 				Help: "1 while the deletion of at least one Backup from storage fails for a reason other than " +
 					"the bucket lock (storage unreachable or refusing; the finalizer stays, the deletion is retried), 0 otherwise",
 				ValueType: &metrics.MetricType{Type: metrics.MetricType_TYPE_GAUGE},
+			},
+			{
+				FqName: walRestoreTimeoutsMetricName,
+				Help: "WAL fetches (restore_command) killed by the WAL restore timeout and answered as 'not found', " +
+					"since the sidecar started",
+				ValueType: &metrics.MetricType{Type: metrics.MetricType_TYPE_COUNTER},
 			},
 		},
 	}, nil
@@ -213,6 +220,10 @@ func (m MetricsServerImplementation) Collect(
 			{
 				FqName: backupDeletionFailingMetricName,
 				Value:  backupDeletionFailing,
+			},
+			{
+				FqName: walRestoreTimeoutsMetricName,
+				Value:  float64(walRestoreTimeouts.Load()),
 			},
 			{
 				FqName: firstRecoverabilityPointMetricName,

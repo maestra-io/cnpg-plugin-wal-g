@@ -53,3 +53,40 @@ func TestRunConcurrentWithReaper(t *testing.T) {
 		t.Errorf("wrong result: %v", err)
 	}
 }
+
+// A deadline bounds Run even when the command leaves a child that holds its
+// stdout/stderr, as `wal-g wal-fetch` does with its `wal-prefetch` processes:
+// the whole process group is killed, so the pipes close.
+func TestRunDeadlineKillsChildrenHoldingPipes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := New("sh", "-c", "sleep 300 & exec sleep 300").WithContext(ctx).Run()
+	if err == nil {
+		t.Fatal("a run past its deadline must fail")
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("Run returned after %s, want shortly after the 200ms deadline", elapsed)
+	}
+}
+
+// The same when the direct process exits before the deadline and only its
+// background child still holds the pipes (wal-fetch done or failed fast, a
+// prefetch hung on the storage): the deadline still kills the group.
+func TestRunDeadlineKillsChildrenAfterDirectExit(t *testing.T) {
+	reaperCtx, stopReaper := context.WithCancel(context.Background())
+	defer stopReaper()
+	go func() { _ = (&ZombieProcessReaper{}).Start(reaperCtx) }()
+	time.Sleep(50 * time.Millisecond) // the reaper subscribes to SIGCHLD
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	res, _ := New("sh", "-c", "sleep 300 & exit 0").WithContext(ctx).Run()
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("Run returned after %s, want shortly after the 300ms deadline", elapsed)
+	}
+	if res.State() == nil || res.State().ExitCode() != 0 {
+		t.Fatalf("want the direct process's own exit status 0, got %v", res.State())
+	}
+}
