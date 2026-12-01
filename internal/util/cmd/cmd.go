@@ -97,13 +97,9 @@ func (c Builder) Run() (result *RunResult, err error) {
 		state:  nil,
 	}
 
-	cmd := exec.CommandContext(c.ctx, c.name, c.args...)
-	// On cancel, kill the whole process group, not just the direct child:
-	// `wal-g wal-fetch` forks `wal-g wal-prefetch` processes that inherit its
-	// stdout/stderr, and cmd.Wait below waits until every holder of those pipes
-	// exits, so a hung prefetch would outlive any deadline.
+	cmd := exec.Command(c.name, c.args...)
+	// Own process group, killed whole when the context ends (below).
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.Env = os.Environ()
 	cmd.Env = append(cmd.Env, c.envsList()...)
 
@@ -125,7 +121,19 @@ func (c Builder) Run() (result *RunResult, err error) {
 	logger.V(1).Info("Starting subprocess")
 
 	cmdWaitStatus, err := wait(c.ctx, exited)
-	_ = cmd.Wait() // runnning explicit cmd.Wait to finish stdout/stderr piping && do resources cleanup
+	// cmd.Wait finishes stdout/stderr piping and cleans up. It returns only when
+	// every holder of those pipes exits: `wal-g wal-fetch` forks `wal-g
+	// wal-prefetch` processes that inherit them and may outlive it. So once the
+	// context ends, whether the direct process is still running or not, the
+	// whole process group is killed.
+	waited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(waited) }()
+	select {
+	case <-waited:
+	case <-c.ctx.Done():
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		<-waited
+	}
 
 	result.stdout = stdoutBuf.Bytes()
 	result.stderr = stderrBuf.Bytes()

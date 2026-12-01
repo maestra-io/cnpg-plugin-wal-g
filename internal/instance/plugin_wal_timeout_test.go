@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -110,7 +111,7 @@ var _ = Describe("WAL restore timeout", func() {
 
 		It("kills a hung fetch at the limit and reports errWALFetchTimeout", func() {
 			start := time.Now()
-			result, err := boundedFetch(ctx, 300*time.Millisecond, hang)
+			result, err := boundedFetch(ctx, 300*time.Millisecond, nil, hang)
 			Expect(err).To(MatchError(errWALFetchTimeout))
 			Expect(time.Since(start)).To(BeNumerically("<", 10*time.Second))
 			// Not the wal-g "not found" exit code: the retry loop of the
@@ -118,8 +119,32 @@ var _ = Describe("WAL restore timeout", func() {
 			Expect(result.State().ExitCode()).NotTo(Equal(walFetchNotFoundExitCode))
 		})
 
+		It("moves the deadline to the promotion cap when promotion starts during the fetch", func() {
+			defer func(c, p time.Duration) { PromotingWALRestoreTimeout, promotionPollInterval = c, p }(
+				PromotingWALRestoreTimeout, promotionPollInterval)
+			PromotingWALRestoreTimeout, promotionPollInterval = 500*time.Millisecond, 50*time.Millisecond
+			var promoted atomic.Bool
+			time.AfterFunc(200*time.Millisecond, func() { promoted.Store(true) })
+			start := time.Now()
+			_, err := boundedFetch(ctx, 30*time.Second, promoted.Load, hang)
+			Expect(err).To(MatchError(errWALFetchTimeout))
+			Expect(err.Error()).To(ContainSubstring("(500ms)"))
+			Expect(time.Since(start)).To(BeNumerically("<", 10*time.Second))
+		})
+
+		It("keeps the limit while the instance is not promoted", func() {
+			defer func(p time.Duration) { promotionPollInterval = p }(promotionPollInterval)
+			promotionPollInterval = 10 * time.Millisecond
+			result, err := boundedFetch(ctx, 10*time.Second, func() bool { return false },
+				func(c context.Context) (*cmd.RunResult, error) {
+					return cmd.New("sh", "-c", "sleep 0.5").WithContext(c).Run()
+				})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.State().ExitCode()).To(BeZero())
+		})
+
 		It("passes results within the limit through unchanged", func() {
-			_, err := boundedFetch(ctx, 10*time.Second, func(c context.Context) (*cmd.RunResult, error) {
+			_, err := boundedFetch(ctx, 10*time.Second, nil, func(c context.Context) (*cmd.RunResult, error) {
 				return cmd.New("sh", "-c", "exit 74").WithContext(c).Run()
 			})
 			Expect(err).To(HaveOccurred())
@@ -127,7 +152,7 @@ var _ = Describe("WAL restore timeout", func() {
 		})
 
 		It("does not bound a fetch when the limit is 0 (recovery mode)", func() {
-			result, err := boundedFetch(ctx, 0, func(c context.Context) (*cmd.RunResult, error) {
+			result, err := boundedFetch(ctx, 0, nil, func(c context.Context) (*cmd.RunResult, error) {
 				_, hasDeadline := c.Deadline()
 				Expect(hasDeadline).To(BeFalse())
 				return cmd.New("sh", "-c", "sleep 0.5").WithContext(c).Run()
@@ -139,7 +164,7 @@ var _ = Describe("WAL restore timeout", func() {
 		It("does not call a cancelled request a timeout", func() {
 			parent, cancel := context.WithCancel(ctx)
 			go func() { time.Sleep(100 * time.Millisecond); cancel() }()
-			_, err := boundedFetch(parent, 10*time.Second, hang)
+			_, err := boundedFetch(parent, 10*time.Second, func() bool { return false }, hang)
 			Expect(err).To(HaveOccurred())
 			Expect(errors.Is(err, errWALFetchTimeout)).To(BeFalse())
 		})

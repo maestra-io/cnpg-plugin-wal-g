@@ -63,7 +63,10 @@ const (
 
 	DefaultWALRestoreTimeout        = 120 * time.Second
 	DefaultWALRestoreHistoryTimeout = 60 * time.Second
+)
 
+// Vars, not consts, only so tests can shorten them.
+var (
 	// PromotingWALRestoreTimeout caps every fetch of the instance CNPG is
 	// promoting. With the storage unreachable, PostgreSQL issues several
 	// restores between the stream's end and the new timeline (the next
@@ -72,6 +75,10 @@ const (
 	// default limits alone would still hold the cluster without a primary for
 	// 7 minutes. A healthy fetch takes about a second.
 	PromotingWALRestoreTimeout = 15 * time.Second
+
+	// promotionPollInterval: how often a running fetch rechecks whether this
+	// instance became the one being promoted (a read of the watch cache).
+	promotionPollInterval = time.Second
 )
 
 // errWALFetchTimeout marks a fetch killed by the WAL restore timeout.
@@ -110,20 +117,49 @@ func promotionPending(cluster *cnpgv1.Cluster, podName string) bool {
 }
 
 // boundedFetch runs fetch with a deadline of timeout (none when 0) and
-// reports a kill by that deadline as errWALFetchTimeout.
+// reports a kill by that deadline as errWALFetchTimeout. A fetch that started
+// before CNPG picked this instance for promotion would keep its longer limit,
+// so while it runs, promoting (nil: never) is polled; once it reports true the
+// deadline moves to PromotingWALRestoreTimeout after the fetch's start.
 func boundedFetch(
 	ctx context.Context,
 	timeout time.Duration,
+	promoting func() bool,
 	fetch func(ctx context.Context) (*cmd.RunResult, error),
 ) (*cmd.RunResult, error) {
 	if timeout <= 0 {
 		return fetch(ctx)
 	}
-	fetchCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	start := time.Now()
+	fetchCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var limit atomic.Int64
+	limit.Store(int64(timeout))
+	timer := time.AfterFunc(timeout, func() {
+		cancel(fmt.Errorf("%w (%s)", errWALFetchTimeout, time.Duration(limit.Load())))
+	})
+	defer timer.Stop()
+	if promoting != nil && timeout > PromotingWALRestoreTimeout {
+		go func() {
+			tick := time.NewTicker(promotionPollInterval)
+			defer tick.Stop()
+			for {
+				select {
+				case <-fetchCtx.Done():
+					return
+				case <-tick.C:
+					if promoting() {
+						limit.Store(int64(PromotingWALRestoreTimeout))
+						timer.Reset(max(0, PromotingWALRestoreTimeout-time.Since(start)))
+						return
+					}
+				}
+			}
+		}()
+	}
 	result, err := fetch(fetchCtx)
-	if err != nil && errors.Is(fetchCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-		return result, fmt.Errorf("%w (%s): %w", errWALFetchTimeout, timeout, err)
+	if cause := context.Cause(fetchCtx); err != nil && errors.Is(cause, errWALFetchTimeout) && ctx.Err() == nil {
+		return result, fmt.Errorf("%w: %w", cause, err)
 	}
 	return result, err
 }
@@ -273,8 +309,10 @@ func (w WALServiceImplementation) Restore(
 	walgClient := walg.NewClientFromBackupConfig(backupConfig, pgMajorVersion)
 	timeout := walRestoreTimeout(request.SourceWalName,
 		promotionPending(live, w.PodName) || promotionPending(cluster, w.PodName))
+	// The request's copy cannot change during the fetch; the watch can.
+	promoting := func() bool { return promotionPending(w.liveCluster(childrenCtx, cluster), w.PodName) }
 	fetch := func(fetchCtx context.Context) (*cmd.RunResult, error) {
-		return boundedFetch(fetchCtx, timeout, func(c context.Context) (*cmd.RunResult, error) {
+		return boundedFetch(fetchCtx, timeout, promoting, func(c context.Context) (*cmd.RunResult, error) {
 			return walgClient.WALFetch(c, request.SourceWalName, request.DestinationFileName)
 		})
 	}
@@ -291,10 +329,14 @@ func (w WALServiceImplementation) Restore(
 
 	if errors.Is(err, errWALFetchTimeout) {
 		walRestoreTimeouts.Add(1)
+		elapsed, limit := time.Since(start), timeout
+		if elapsed < timeout { // only the promotion cap ends a fetch early
+			limit = PromotingWALRestoreTimeout
+		}
 		logger.Info(fmt.Sprintf(
 			"wal-g wal-fetch %s timed out after %s (limit %s): answering 'not found' so PostgreSQL moves on "+
 				"(streaming, a pending promotion) instead of waiting on the object storage",
-			request.SourceWalName, time.Since(start).Round(time.Millisecond), timeout))
+			request.SourceWalName, elapsed.Round(time.Millisecond), limit))
 		return &wal.WALRestoreResult{}, err
 	}
 	if err != nil && result.State().ExitCode() == walFetchNotFoundExitCode {

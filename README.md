@@ -70,7 +70,8 @@ primary. The sidecar of a running instance therefore kills a fetch that outlives
 `wal-restore` exits 1, a standby falls back to streaming and retries the archive later, and a
 pending promotion proceeds. While the instance is the one CNPG is promoting
 (`status.targetPrimary` names it, `status.currentPrimary` not yet), every fetch is capped at
-**15 s**: with the storage unreachable, PostgreSQL issues several restores between the end of the
+**15 s** from its start, a fetch already running when the promotion begins too (it rechecks the
+sidecar's watch of the Cluster every second): with the storage unreachable, PostgreSQL issues several restores between the end of the
 stream and the new timeline (five in a kind reproduction: the next timeline's history, the last
 segment twice, two history files), which the default limits alone would turn into 7 minutes
 without a primary. Each such fetch logs `wal-g wal-fetch <file> timed out after ...`
