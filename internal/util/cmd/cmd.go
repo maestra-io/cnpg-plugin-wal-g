@@ -98,6 +98,12 @@ func (c Builder) Run() (result *RunResult, err error) {
 	}
 
 	cmd := exec.CommandContext(c.ctx, c.name, c.args...)
+	// On cancel, kill the whole process group, not just the direct child:
+	// `wal-g wal-fetch` forks `wal-g wal-prefetch` processes that inherit its
+	// stdout/stderr, and cmd.Wait below waits until every holder of those pipes
+	// exits, so a hung prefetch would outlive any deadline.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.Env = os.Environ()
 	cmd.Env = append(cmd.Env, c.envsList()...)
 

@@ -20,7 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cloudnative-pg/cnpg-i/pkg/wal"
@@ -42,6 +44,68 @@ const walFetchNotFoundExitCode = 74
 // errSwitchoverGuardRefused is returned (as "not found") for a segment the
 // switchover guard does not serve.
 var errSwitchoverGuardRefused = errors.New("switchover WAL guard: segment withheld during switchover")
+
+// WAL restore timeout. PostgreSQL acts on a promote request only after the
+// restore_command in progress returns, and nothing else bounds `wal-g
+// wal-fetch`: with the object storage unreachable, a promoting instance sat in
+// one fetch for 32 minutes (omega, 01.12.2026). A fetch that outlives the limit
+// is killed and answered like "not found" (CNPG's wal-restore then exits 1,
+// not by a signal), so a standby goes back to streaming and retries the
+// archive later, and a pending promotion proceeds. Only the sidecar of a
+// running instance ("normal" mode) is bounded: a full-recovery job ("recovery"
+// mode) would take "not found" as the end of the archive and finish the
+// recovery early, so it keeps waiting.
+const (
+	// WALRestoreTimeoutKey / WALRestoreHistoryTimeoutKey are the viper keys
+	// (sidecar flags / env) of the limits; 0 means no limit.
+	WALRestoreTimeoutKey        = "wal-restore-timeout"
+	WALRestoreHistoryTimeoutKey = "wal-restore-history-timeout"
+
+	DefaultWALRestoreTimeout        = 120 * time.Second
+	DefaultWALRestoreHistoryTimeout = 60 * time.Second
+)
+
+// errWALFetchTimeout marks a fetch killed by the WAL restore timeout.
+var errWALFetchTimeout = errors.New("wal-g wal-fetch exceeded the WAL restore timeout")
+
+// walRestoreTimeouts counts fetches killed by the WAL restore timeout.
+var walRestoreTimeouts atomic.Int64
+
+// walRestoreTimeout returns the limit of one fetch of walName: 0 (none) in
+// recovery mode, the history limit for timeline history files, the segment
+// limit for anything else.
+func walRestoreTimeout(walName string) time.Duration {
+	if viper.GetString("mode") != common.PluginModeNormal {
+		return 0
+	}
+	key, timeout := WALRestoreTimeoutKey, DefaultWALRestoreTimeout
+	if strings.HasSuffix(walName, ".history") {
+		key, timeout = WALRestoreHistoryTimeoutKey, DefaultWALRestoreHistoryTimeout
+	}
+	if d, ok := durationFromViper(key); ok && d >= 0 {
+		timeout = d
+	}
+	return timeout
+}
+
+// boundedFetch runs fetch with a deadline of timeout (none when 0) and
+// reports a kill by that deadline as errWALFetchTimeout.
+func boundedFetch(
+	ctx context.Context,
+	timeout time.Duration,
+	fetch func(ctx context.Context) (*cmd.RunResult, error),
+) (*cmd.RunResult, error) {
+	if timeout <= 0 {
+		return fetch(ctx)
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	result, err := fetch(fetchCtx)
+	if err != nil && errors.Is(fetchCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+		return result, fmt.Errorf("%w (%s): %w", errWALFetchTimeout, timeout, err)
+	}
+	return result, err
+}
 
 var (
 	lastArchivedWALTime   *v1.Time // IMPORTANT: Do not access directly, use only thread-safe methods SetLastArchivedWALTime/GetLastArchivedWALTime
@@ -184,10 +248,14 @@ func (w WALServiceImplementation) Restore(
 	}
 
 	walgClient := walg.NewClientFromBackupConfig(backupConfig, pgMajorVersion)
+	timeout := walRestoreTimeout(request.SourceWalName)
 	fetch := func(fetchCtx context.Context) (*cmd.RunResult, error) {
-		return walgClient.WALFetch(fetchCtx, request.SourceWalName, request.DestinationFileName)
+		return boundedFetch(fetchCtx, timeout, func(c context.Context) (*cmd.RunResult, error) {
+			return walgClient.WALFetch(c, request.SourceWalName, request.DestinationFileName)
+		})
 	}
 
+	start := time.Now()
 	var result *cmd.RunResult
 	if action == restoreRetryOnMiss {
 		result, err = w.fetchAsTargetPrimary(childrenCtx, logger, decidedOn, request.SourceWalName, fetch)
@@ -197,6 +265,14 @@ func (w WALServiceImplementation) Restore(
 
 	logger = logger.WithValues("stdout", string(result.Stdout()), "stderr", string(result.Stderr()))
 
+	if errors.Is(err, errWALFetchTimeout) {
+		walRestoreTimeouts.Add(1)
+		logger.Info(fmt.Sprintf(
+			"wal-g wal-fetch %s timed out after %s (limit %s): answering 'not found' so PostgreSQL moves on "+
+				"(streaming, a pending promotion) instead of waiting on the object storage",
+			request.SourceWalName, time.Since(start).Round(time.Millisecond), timeout))
+		return &wal.WALRestoreResult{}, err
+	}
 	if err != nil && result.State().ExitCode() == walFetchNotFoundExitCode {
 		logger.Info(fmt.Sprintf("Run wal-g fetch %s %s: no WAL archive found in storage", request.SourceWalName, request.DestinationFileName))
 		return &wal.WALRestoreResult{}, err

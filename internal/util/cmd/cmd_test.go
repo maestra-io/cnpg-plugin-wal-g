@@ -53,3 +53,19 @@ func TestRunConcurrentWithReaper(t *testing.T) {
 		t.Errorf("wrong result: %v", err)
 	}
 }
+
+// A deadline bounds Run even when the command leaves a child that holds its
+// stdout/stderr, as `wal-g wal-fetch` does with its `wal-prefetch` processes:
+// the whole process group is killed, so the pipes close.
+func TestRunDeadlineKillsChildrenHoldingPipes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := New("sh", "-c", "sleep 300 & exec sleep 300").WithContext(ctx).Run()
+	if err == nil {
+		t.Fatal("a run past its deadline must fail")
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("Run returned after %s, want shortly after the 200ms deadline", elapsed)
+	}
+}

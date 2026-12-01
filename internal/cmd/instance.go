@@ -69,5 +69,18 @@ func NewInstanceSubcommand() *cobra.Command {
 	_ = viper.BindPFlag(instance.SwitchoverTargetRetryIntervalKey, cmd.Flags().Lookup(instance.SwitchoverTargetRetryIntervalKey))
 	_ = viper.BindEnv(instance.SwitchoverTargetRetryIntervalKey, "SWITCHOVER_TARGET_RETRY_INTERVAL")
 
+	// WAL restore timeout (internal/instance/plugin_wal.go), normal mode only.
+	cmd.Flags().Duration(instance.WALRestoreTimeoutKey, instance.DefaultWALRestoreTimeout,
+		"longest one 'wal-g wal-fetch' of a WAL segment may run before it is killed and answered as 'not found', "+
+			"so a promotion or a fallback to streaming does not wait on an unreachable storage "+
+			"(0 = no limit; not applied in recovery mode) [env WAL_RESTORE_TIMEOUT]")
+	_ = viper.BindPFlag(instance.WALRestoreTimeoutKey, cmd.Flags().Lookup(instance.WALRestoreTimeoutKey))
+	_ = viper.BindEnv(instance.WALRestoreTimeoutKey, "WAL_RESTORE_TIMEOUT")
+
+	cmd.Flags().Duration(instance.WALRestoreHistoryTimeoutKey, instance.DefaultWALRestoreHistoryTimeout,
+		"the same limit for timeline history files (*.history) [env WAL_RESTORE_HISTORY_TIMEOUT]")
+	_ = viper.BindPFlag(instance.WALRestoreHistoryTimeoutKey, cmd.Flags().Lookup(instance.WALRestoreHistoryTimeoutKey))
+	_ = viper.BindEnv(instance.WALRestoreHistoryTimeoutKey, "WAL_RESTORE_HISTORY_TIMEOUT")
+
 	return cmd
 }
