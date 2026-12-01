@@ -67,18 +67,19 @@ const (
 
 // Vars, not consts, only so tests can shorten them.
 var (
-	// PromotingWALRestoreTimeout caps every fetch of the instance CNPG is
-	// promoting. With the storage unreachable, PostgreSQL issues several
-	// restores between the stream's end and the new timeline (the next
-	// timeline's history, the last segment, again after the promote request,
-	// the history files once more: five in the kind reproduction), so the
-	// default limits alone would still hold the cluster without a primary for
-	// 7 minutes. A healthy fetch takes about a second.
-	PromotingWALRestoreTimeout = 15 * time.Second
+	// SwitchoverWALRestoreTimeout caps every fetch of every instance while CNPG
+	// changes the cluster's primary (switchoverInProgress). With the storage
+	// unreachable, the target issues several restores between the stream's end
+	// and the new timeline (five in the kind reproduction), and every other
+	// instance issues several more before it streams the new timeline; with
+	// dataDurability: required no commit lands until one of them does. The
+	// default limits alone kept the first commit at T0+590 s on omicron. A
+	// healthy fetch takes about a second.
+	SwitchoverWALRestoreTimeout = 15 * time.Second
 
-	// promotionPollInterval: how often a running fetch rechecks whether this
-	// instance became the one being promoted (a read of the watch cache).
-	promotionPollInterval = time.Second
+	// switchoverPollInterval: how often a running fetch rechecks whether a
+	// switchover began (a read of the watch cache).
+	switchoverPollInterval = time.Second
 )
 
 // errWALFetchTimeout marks a fetch killed by the WAL restore timeout.
@@ -89,9 +90,9 @@ var walRestoreTimeouts atomic.Int64
 
 // walRestoreTimeout returns the limit of one fetch of walName: 0 (none) in
 // recovery mode, the history limit for timeline history files, the segment
-// limit for anything else, at most PromotingWALRestoreTimeout while this
-// instance is being promoted.
-func walRestoreTimeout(walName string, promoting bool) time.Duration {
+// limit for anything else, at most SwitchoverWALRestoreTimeout during a
+// switchover or failover.
+func walRestoreTimeout(walName string, switchover bool) time.Duration {
 	if viper.GetString("mode") != common.PluginModeNormal {
 		return 0
 	}
@@ -102,29 +103,37 @@ func walRestoreTimeout(walName string, promoting bool) time.Duration {
 	if d, ok := durationFromViper(key); ok && d >= 0 {
 		timeout = d
 	}
-	if promoting && timeout > PromotingWALRestoreTimeout {
-		timeout = PromotingWALRestoreTimeout
+	if switchover && timeout > SwitchoverWALRestoreTimeout {
+		timeout = SwitchoverWALRestoreTimeout
 	}
 	return timeout
 }
 
-// promotionPending reports whether podName is the instance CNPG is promoting
-// (switchover or failover): status.targetPrimary names it and
-// status.currentPrimary does not yet.
-func promotionPending(cluster *cnpgv1.Cluster, podName string) bool {
-	return cluster != nil && podName != "" &&
-		cluster.Status.TargetPrimary == podName && cluster.Status.CurrentPrimary != podName
+// switchoverInProgress reports whether CNPG is changing the cluster's primary
+// (switchover or failover), for every instance alike: from the moment
+// status.targetPrimary names a new primary ("pending" while a failover picks
+// one) until the phase leaves "Switchover in progress" / "Failing over". The
+// phase stays there after status.currentPrimary has moved, while the other
+// instances switch to the new timeline, which is when a synchronous standby
+// must come back before anything commits.
+func switchoverInProgress(cluster *cnpgv1.Cluster) bool {
+	if cluster == nil {
+		return false
+	}
+	s := cluster.Status
+	return (s.TargetPrimary != "" && s.TargetPrimary != s.CurrentPrimary) ||
+		s.Phase == cnpgv1.PhaseSwitchover || s.Phase == cnpgv1.PhaseFailOver
 }
 
 // boundedFetch runs fetch with a deadline of timeout (none when 0) and
 // reports a kill by that deadline as errWALFetchTimeout. A fetch that started
-// before CNPG picked this instance for promotion would keep its longer limit,
-// so while it runs, promoting (nil: never) is polled; once it reports true the
-// deadline moves to PromotingWALRestoreTimeout after the fetch's start.
+// before a switchover would keep its longer limit, so while it runs,
+// switchover (nil: never) is polled; once it reports true the deadline moves
+// to SwitchoverWALRestoreTimeout after the fetch's start.
 func boundedFetch(
 	ctx context.Context,
 	timeout time.Duration,
-	promoting func() bool,
+	switchover func() bool,
 	fetch func(ctx context.Context) (*cmd.RunResult, error),
 ) (*cmd.RunResult, error) {
 	if timeout <= 0 {
@@ -139,18 +148,18 @@ func boundedFetch(
 		cancel(fmt.Errorf("%w (%s)", errWALFetchTimeout, time.Duration(limit.Load())))
 	})
 	defer timer.Stop()
-	if promoting != nil && timeout > PromotingWALRestoreTimeout {
+	if switchover != nil && timeout > SwitchoverWALRestoreTimeout {
 		go func() {
-			tick := time.NewTicker(promotionPollInterval)
+			tick := time.NewTicker(switchoverPollInterval)
 			defer tick.Stop()
 			for {
 				select {
 				case <-fetchCtx.Done():
 					return
 				case <-tick.C:
-					if promoting() {
-						limit.Store(int64(PromotingWALRestoreTimeout))
-						timer.Reset(max(0, PromotingWALRestoreTimeout-time.Since(start)))
+					if switchover() {
+						limit.Store(int64(SwitchoverWALRestoreTimeout))
+						timer.Reset(max(0, SwitchoverWALRestoreTimeout-time.Since(start)))
 						return
 					}
 				}
@@ -307,12 +316,11 @@ func (w WALServiceImplementation) Restore(
 	}
 
 	walgClient := walg.NewClientFromBackupConfig(backupConfig, pgMajorVersion)
-	timeout := walRestoreTimeout(request.SourceWalName,
-		promotionPending(live, w.PodName) || promotionPending(cluster, w.PodName))
+	timeout := walRestoreTimeout(request.SourceWalName, switchoverInProgress(live) || switchoverInProgress(cluster))
 	// The request's copy cannot change during the fetch; the watch can.
-	promoting := func() bool { return promotionPending(w.liveCluster(childrenCtx, cluster), w.PodName) }
+	switchover := func() bool { return switchoverInProgress(w.liveCluster(childrenCtx, cluster)) }
 	fetch := func(fetchCtx context.Context) (*cmd.RunResult, error) {
-		return boundedFetch(fetchCtx, timeout, promoting, func(c context.Context) (*cmd.RunResult, error) {
+		return boundedFetch(fetchCtx, timeout, switchover, func(c context.Context) (*cmd.RunResult, error) {
 			return walgClient.WALFetch(c, request.SourceWalName, request.DestinationFileName)
 		})
 	}
@@ -330,8 +338,8 @@ func (w WALServiceImplementation) Restore(
 	if errors.Is(err, errWALFetchTimeout) {
 		walRestoreTimeouts.Add(1)
 		elapsed, limit := time.Since(start), timeout
-		if elapsed < timeout { // only the promotion cap ends a fetch early
-			limit = PromotingWALRestoreTimeout
+		if elapsed < timeout { // only the switchover cap ends a fetch early
+			limit = SwitchoverWALRestoreTimeout
 		}
 		logger.Info(fmt.Sprintf(
 			"wal-g wal-fetch %s timed out after %s (limit %s): answering 'not found' so PostgreSQL moves on "+

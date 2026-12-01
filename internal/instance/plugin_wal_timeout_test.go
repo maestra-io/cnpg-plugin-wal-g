@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/spf13/viper"
@@ -66,9 +67,9 @@ var _ = Describe("WAL restore timeout", func() {
 			Expect(walRestoreTimeout("00000009.history", false)).To(Equal(DefaultWALRestoreHistoryTimeout))
 		})
 
-		It("caps every fetch at 15s while this instance is being promoted, but keeps 0 as no limit", func() {
-			Expect(walRestoreTimeout(oldTLSegment, true)).To(Equal(PromotingWALRestoreTimeout))
-			Expect(walRestoreTimeout("00000009.history", true)).To(Equal(PromotingWALRestoreTimeout))
+		It("caps every fetch at 15s during a switchover, but keeps 0 as no limit", func() {
+			Expect(walRestoreTimeout(oldTLSegment, true)).To(Equal(SwitchoverWALRestoreTimeout))
+			Expect(walRestoreTimeout("00000009.history", true)).To(Equal(SwitchoverWALRestoreTimeout))
 			viper.Set(WALRestoreHistoryTimeoutKey, "5s")
 			Expect(walRestoreTimeout("00000009.history", true)).To(Equal(5 * time.Second))
 			viper.Set(WALRestoreTimeoutKey, "0")
@@ -83,14 +84,22 @@ var _ = Describe("WAL restore timeout", func() {
 		})
 	})
 
-	Describe("promotionPending", func() {
-		It("is true only for the target primary before CNPG records it as the current one", func() {
-			Expect(promotionPending(guardCluster("db-1", "db-2", 8, nil), "db-2")).To(BeTrue())
-			Expect(promotionPending(guardCluster("db-1", "db-2", 8, nil), "db-3")).To(BeFalse())
-			Expect(promotionPending(guardCluster("db-2", "db-2", 9, nil), "db-2")).To(BeFalse())
-			Expect(promotionPending(guardCluster("db-1", "pending", 8, nil), "db-2")).To(BeFalse())
-			Expect(promotionPending(nil, "db-2")).To(BeFalse())
-			Expect(promotionPending(guardCluster("db-1", "db-2", 8, nil), "")).To(BeFalse())
+	Describe("switchoverInProgress", func() {
+		withPhase := func(c *cnpgv1.Cluster, phase string) *cnpgv1.Cluster { c.Status.Phase = phase; return c }
+		It("is true for every instance from the new target primary until the switchover phase ends", func() {
+			// target named, not yet current: the target and every other instance
+			Expect(switchoverInProgress(guardCluster("db-1", "db-2", 8, nil))).To(BeTrue())
+			// a failover before the operator picked the new primary
+			Expect(switchoverInProgress(guardCluster("db-1", cnpgv1.PendingFailoverMarker, 8, nil))).To(BeTrue())
+			// current primary moved, the other instances still switch timeline
+			Expect(switchoverInProgress(withPhase(guardCluster("db-2", "db-2", 9, nil), cnpgv1.PhaseSwitchover))).To(BeTrue())
+			Expect(switchoverInProgress(withPhase(guardCluster("db-2", "db-2", 9, nil), cnpgv1.PhaseFailOver))).To(BeTrue())
+		})
+		It("is false in the steady state and for other phases", func() {
+			Expect(switchoverInProgress(withPhase(guardCluster("db-2", "db-2", 9, nil), cnpgv1.PhaseHealthy))).To(BeFalse())
+			Expect(switchoverInProgress(withPhase(guardCluster("db-2", "db-2", 9, nil), "Creating a new replica"))).To(BeFalse())
+			Expect(switchoverInProgress(guardCluster("", "", 1, nil))).To(BeFalse())
+			Expect(switchoverInProgress(nil)).To(BeFalse())
 		})
 	})
 
@@ -119,10 +128,10 @@ var _ = Describe("WAL restore timeout", func() {
 			Expect(result.State().ExitCode()).NotTo(Equal(walFetchNotFoundExitCode))
 		})
 
-		It("moves the deadline to the promotion cap when promotion starts during the fetch", func() {
-			defer func(c, p time.Duration) { PromotingWALRestoreTimeout, promotionPollInterval = c, p }(
-				PromotingWALRestoreTimeout, promotionPollInterval)
-			PromotingWALRestoreTimeout, promotionPollInterval = 500*time.Millisecond, 50*time.Millisecond
+		It("moves the deadline to the switchover cap when a switchover starts during the fetch", func() {
+			defer func(c, p time.Duration) { SwitchoverWALRestoreTimeout, switchoverPollInterval = c, p }(
+				SwitchoverWALRestoreTimeout, switchoverPollInterval)
+			SwitchoverWALRestoreTimeout, switchoverPollInterval = 500*time.Millisecond, 50*time.Millisecond
 			var promoted atomic.Bool
 			time.AfterFunc(200*time.Millisecond, func() { promoted.Store(true) })
 			start := time.Now()
@@ -132,9 +141,9 @@ var _ = Describe("WAL restore timeout", func() {
 			Expect(time.Since(start)).To(BeNumerically("<", 10*time.Second))
 		})
 
-		It("keeps the limit while the instance is not promoted", func() {
-			defer func(p time.Duration) { promotionPollInterval = p }(promotionPollInterval)
-			promotionPollInterval = 10 * time.Millisecond
+		It("keeps the limit while no switchover runs", func() {
+			defer func(p time.Duration) { switchoverPollInterval = p }(switchoverPollInterval)
+			switchoverPollInterval = 10 * time.Millisecond
 			result, err := boundedFetch(ctx, 10*time.Second, func() bool { return false },
 				func(c context.Context) (*cmd.RunResult, error) {
 					return cmd.New("sh", "-c", "sleep 0.5").WithContext(c).Run()
