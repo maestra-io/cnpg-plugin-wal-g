@@ -63,6 +63,15 @@ const (
 
 	DefaultWALRestoreTimeout        = 120 * time.Second
 	DefaultWALRestoreHistoryTimeout = 60 * time.Second
+
+	// PromotingWALRestoreTimeout caps every fetch of the instance CNPG is
+	// promoting. With the storage unreachable, PostgreSQL issues several
+	// restores between the stream's end and the new timeline (the next
+	// timeline's history, the last segment, again after the promote request,
+	// the history files once more: five in the kind reproduction), so the
+	// default limits alone would still hold the cluster without a primary for
+	// 7 minutes. A healthy fetch takes about a second.
+	PromotingWALRestoreTimeout = 15 * time.Second
 )
 
 // errWALFetchTimeout marks a fetch killed by the WAL restore timeout.
@@ -73,8 +82,9 @@ var walRestoreTimeouts atomic.Int64
 
 // walRestoreTimeout returns the limit of one fetch of walName: 0 (none) in
 // recovery mode, the history limit for timeline history files, the segment
-// limit for anything else.
-func walRestoreTimeout(walName string) time.Duration {
+// limit for anything else, at most PromotingWALRestoreTimeout while this
+// instance is being promoted.
+func walRestoreTimeout(walName string, promoting bool) time.Duration {
 	if viper.GetString("mode") != common.PluginModeNormal {
 		return 0
 	}
@@ -85,7 +95,18 @@ func walRestoreTimeout(walName string) time.Duration {
 	if d, ok := durationFromViper(key); ok && d >= 0 {
 		timeout = d
 	}
+	if promoting && timeout > PromotingWALRestoreTimeout {
+		timeout = PromotingWALRestoreTimeout
+	}
 	return timeout
+}
+
+// promotionPending reports whether podName is the instance CNPG is promoting
+// (switchover or failover): status.targetPrimary names it and
+// status.currentPrimary does not yet.
+func promotionPending(cluster *cnpgv1.Cluster, podName string) bool {
+	return cluster != nil && podName != "" &&
+		cluster.Status.TargetPrimary == podName && cluster.Status.CurrentPrimary != podName
 }
 
 // boundedFetch runs fetch with a deadline of timeout (none when 0) and
@@ -217,6 +238,7 @@ func (w WALServiceImplementation) Restore(
 
 	action := restoreNormally
 	decidedOn := cluster
+	live := cluster
 	if viper.GetString("mode") == common.PluginModeNormal {
 		// Two views of the Cluster: the sidecar's own watch and the instance
 		// manager's copy in the request. Either may lag; a switchover seen in
@@ -224,6 +246,7 @@ func (w WALServiceImplementation) Restore(
 		var reason string
 		// The opt-out parameters are taken from the fresher (watched) copy.
 		decidedOn = w.liveCluster(ctx, cluster)
+		live = decidedOn
 		opts := switchoverGuardOptionsFromCluster(decidedOn)
 		action, reason = decideRestoreAction(decidedOn, w.PodName, request.SourceWalName, opts)
 		if action == restoreNormally && decidedOn != cluster {
@@ -248,7 +271,8 @@ func (w WALServiceImplementation) Restore(
 	}
 
 	walgClient := walg.NewClientFromBackupConfig(backupConfig, pgMajorVersion)
-	timeout := walRestoreTimeout(request.SourceWalName)
+	timeout := walRestoreTimeout(request.SourceWalName,
+		promotionPending(live, w.PodName) || promotionPending(cluster, w.PodName))
 	fetch := func(fetchCtx context.Context) (*cmd.RunResult, error) {
 		return boundedFetch(fetchCtx, timeout, func(c context.Context) (*cmd.RunResult, error) {
 			return walgClient.WALFetch(c, request.SourceWalName, request.DestinationFileName)

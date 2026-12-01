@@ -68,7 +68,12 @@ outage lasted, so a switchover target could not promote and the cluster stayed w
 primary. The sidecar of a running instance therefore kills a fetch that outlives its limit
 (with the `wal-g wal-prefetch` children it forked) and answers it like "not found": CNPG's
 `wal-restore` exits 1, a standby falls back to streaming and retries the archive later, and a
-pending promotion proceeds. Each such fetch logs `wal-g wal-fetch <file> timed out after ...`
+pending promotion proceeds. While the instance is the one CNPG is promoting
+(`status.targetPrimary` names it, `status.currentPrimary` not yet), every fetch is capped at
+**15 s**: with the storage unreachable, PostgreSQL issues several restores between the end of the
+stream and the new timeline (five in a kind reproduction: the next timeline's history, the last
+segment twice, two history files), which the default limits alone would turn into 7 minutes
+without a primary. Each such fetch logs `wal-g wal-fetch <file> timed out after ...`
 and counts in `cnpg_plugin_wal_g_wal_restore_timeouts_total` (since the sidecar started).
 
 The sidecar of a full-recovery job (`--mode recovery`: bootstrap from a backup, PITR) is never

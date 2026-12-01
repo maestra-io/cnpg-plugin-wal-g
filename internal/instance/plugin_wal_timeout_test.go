@@ -43,33 +43,53 @@ var _ = Describe("WAL restore timeout", func() {
 		BeforeEach(func() { viper.Set("mode", common.PluginModeNormal) })
 
 		It("defaults to 120s for a WAL segment and 60s for a timeline history file", func() {
-			Expect(walRestoreTimeout(oldTLSegment)).To(Equal(120 * time.Second))
-			Expect(walRestoreTimeout("pg_wal/" + oldTLSegment)).To(Equal(120 * time.Second))
-			Expect(walRestoreTimeout(oldTLSegment + ".partial")).To(Equal(120 * time.Second))
-			Expect(walRestoreTimeout("00000009.history")).To(Equal(60 * time.Second))
+			Expect(walRestoreTimeout(oldTLSegment, false)).To(Equal(120 * time.Second))
+			Expect(walRestoreTimeout("pg_wal/"+oldTLSegment, false)).To(Equal(120 * time.Second))
+			Expect(walRestoreTimeout(oldTLSegment+".partial", false)).To(Equal(120 * time.Second))
+			Expect(walRestoreTimeout("00000009.history", false)).To(Equal(60 * time.Second))
 		})
 
 		It("takes the configured values, a bare number as seconds, 0 as no limit", func() {
 			viper.Set(WALRestoreTimeoutKey, "30s")
 			viper.Set(WALRestoreHistoryTimeoutKey, "15")
-			Expect(walRestoreTimeout(oldTLSegment)).To(Equal(30 * time.Second))
-			Expect(walRestoreTimeout("00000009.history")).To(Equal(15 * time.Second))
+			Expect(walRestoreTimeout(oldTLSegment, false)).To(Equal(30 * time.Second))
+			Expect(walRestoreTimeout("00000009.history", false)).To(Equal(15 * time.Second))
 			viper.Set(WALRestoreTimeoutKey, "0")
-			Expect(walRestoreTimeout(oldTLSegment)).To(BeZero())
+			Expect(walRestoreTimeout(oldTLSegment, false)).To(BeZero())
 		})
 
 		It("ignores invalid values", func() {
 			viper.Set(WALRestoreTimeoutKey, "soon")
 			viper.Set(WALRestoreHistoryTimeoutKey, "-5s")
-			Expect(walRestoreTimeout(oldTLSegment)).To(Equal(DefaultWALRestoreTimeout))
-			Expect(walRestoreTimeout("00000009.history")).To(Equal(DefaultWALRestoreHistoryTimeout))
+			Expect(walRestoreTimeout(oldTLSegment, false)).To(Equal(DefaultWALRestoreTimeout))
+			Expect(walRestoreTimeout("00000009.history", false)).To(Equal(DefaultWALRestoreHistoryTimeout))
+		})
+
+		It("caps every fetch at 15s while this instance is being promoted, but keeps 0 as no limit", func() {
+			Expect(walRestoreTimeout(oldTLSegment, true)).To(Equal(PromotingWALRestoreTimeout))
+			Expect(walRestoreTimeout("00000009.history", true)).To(Equal(PromotingWALRestoreTimeout))
+			viper.Set(WALRestoreHistoryTimeoutKey, "5s")
+			Expect(walRestoreTimeout("00000009.history", true)).To(Equal(5 * time.Second))
+			viper.Set(WALRestoreTimeoutKey, "0")
+			Expect(walRestoreTimeout(oldTLSegment, true)).To(BeZero())
 		})
 
 		It("never bounds the recovery-mode sidecar of a full-recovery job (PITR, restore of a new cluster)", func() {
 			viper.Set("mode", common.PluginModeRecovery)
 			viper.Set(WALRestoreTimeoutKey, "1s")
-			Expect(walRestoreTimeout(oldTLSegment)).To(BeZero())
-			Expect(walRestoreTimeout("00000009.history")).To(BeZero())
+			Expect(walRestoreTimeout(oldTLSegment, false)).To(BeZero())
+			Expect(walRestoreTimeout("00000009.history", true)).To(BeZero())
+		})
+	})
+
+	Describe("promotionPending", func() {
+		It("is true only for the target primary before CNPG records it as the current one", func() {
+			Expect(promotionPending(guardCluster("db-1", "db-2", 8, nil), "db-2")).To(BeTrue())
+			Expect(promotionPending(guardCluster("db-1", "db-2", 8, nil), "db-3")).To(BeFalse())
+			Expect(promotionPending(guardCluster("db-2", "db-2", 9, nil), "db-2")).To(BeFalse())
+			Expect(promotionPending(guardCluster("db-1", "pending", 8, nil), "db-2")).To(BeFalse())
+			Expect(promotionPending(nil, "db-2")).To(BeFalse())
+			Expect(promotionPending(guardCluster("db-1", "db-2", 8, nil), "")).To(BeFalse())
 		})
 	})
 
