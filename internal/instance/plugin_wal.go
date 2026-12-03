@@ -336,8 +336,8 @@ func (w WALServiceImplementation) Restore(
 	if tli := historyTLI(request.SourceWalName); tli > 0 && err != nil && sidecarHistoryCopy != nil &&
 		result.State().ExitCode() != walFetchNotFoundExitCode {
 		var served bool
-		result, served, err = w.historyFromCopy(childrenCtx, logger, sidecarHistoryCopy, tli, cluster,
-			request.DestinationFileName, result, err, fetch)
+		result, served, err = w.historyFromCopy(childrenCtx, logger, sidecarHistoryCopy,
+			archiveID(walgClient.Config()), tli, cluster, request.DestinationFileName, result, err, fetch)
 		if served {
 			return &wal.WALRestoreResult{}, nil
 		}
@@ -378,6 +378,7 @@ func (w WALServiceImplementation) historyFromCopy(
 	ctx context.Context,
 	logger logr.Logger,
 	hc *historyCopy,
+	archive string,
 	tli uint32,
 	fromRequest *cnpgv1.Cluster,
 	dest string,
@@ -389,7 +390,12 @@ func (w WALServiceImplementation) historyFromCopy(
 	for attempt := 1; ; attempt++ {
 		promoting, ownTL, clusterTL := lookupState(w.PodName, fromRequest, w.liveCluster(ctx, fromRequest))
 		lookup := historyLookup{tli, promoting, ownTL, clusterTL, historyCopyMaxAge()}
-		a := hc.answer(lookup)
+		var a historyCopyAnswer
+		if hc.boundTo(archive) {
+			a = hc.answer(lookup)
+		} else { // read from another archive, or not read yet: knows nothing
+			a = answerFromRead(lookup, 0, time.Time{}, false)
+		}
 		if a == historyCopied {
 			serr := hc.serve(tli, dest)
 			if serr == nil {

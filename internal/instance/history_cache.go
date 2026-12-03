@@ -81,6 +81,8 @@ const (
 
 	historyCopyDirName   = "walg-history-copy"
 	historyCopyStateFile = "absent"
+	// historyCopyArchiveFile names the archive the copy was read from.
+	historyCopyArchiveFile = "archive"
 )
 
 // Vars, not consts, only so tests can shorten them.
@@ -122,7 +124,8 @@ var (
 	historyWaits atomic.Int64
 )
 
-// historyCopyDir is the copy's directory for a PostgreSQL major (an archive):
+// historyCopyDir is the copy's directory for a PostgreSQL major (bind ties it
+// to one archive):
 // next to PGDATA on the data volume (survives a pod restart), or under the temp
 // dir when that is not writable.
 func historyCopyDir(pgdata string, pgMajor int) string {
@@ -255,6 +258,13 @@ func (h *historyCopy) answer(l historyLookup) historyCopyAnswer {
 // unknown own timeline (0) rules nothing out: such a promotion waits.
 func (h *historyCopy) answerWithoutFile(l historyLookup) historyCopyAnswer {
 	absent, at, ok := h.state()
+	// a copied file is in the archive, whatever an earlier read found missing
+	// (a refresh that copied it and then failed keeps that earlier read)
+	return answerFromRead(l, absent, at, ok && !h.has(l.tli))
+}
+
+// answerFromRead is answerWithoutFile for a read (ok=false: none) of the archive.
+func answerFromRead(l historyLookup, absent uint32, at time.Time, ok bool) historyCopyAnswer {
 	switch {
 	// timeline 1 has no history file, yet a promotion from it asks for one
 	// (writeTimeLineHistory copies the parent's): never in the archive
@@ -267,6 +277,36 @@ func (h *historyCopy) answerWithoutFile(l historyLookup) historyCopyAnswer {
 	default:
 		return historyUnknown
 	}
+}
+
+// archiveID names an archive: a copy read from one never answers for another.
+func archiveID(c *walg.Config) string {
+	return strings.Join([]string{c.AWSEndpoint, c.WaleS3Prefix, c.WalgGSPrefix}, " ")
+}
+
+// boundTo says whether the copy was read from archive id.
+func (h *historyCopy) boundTo(id string) bool {
+	b, err := os.ReadFile(filepath.Join(h.dir, historyCopyArchiveFile))
+	return err == nil && strings.TrimSuffix(string(b), "\n") == id
+}
+
+// bind ties the copy to archive id: a copy of another archive (the
+// BackupConfig's storage changed) is dropped, files and read, before the new
+// id is written, so a failure halfway leaves a copy that answers for neither.
+func (h *historyCopy) bind(id string) error {
+	if h.boundTo(id) {
+		return nil
+	}
+	names, err := filepath.Glob(filepath.Join(h.dir, "*.history"))
+	if err != nil {
+		return err
+	}
+	for _, n := range append(names, filepath.Join(h.dir, historyCopyStateFile)) {
+		if err := os.Remove(n); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return h.writeFile(historyCopyArchiveFile, []byte(id+"\n"))
 }
 
 // list names the copied history files.
@@ -380,6 +420,9 @@ func (r *historyCopyRefresher) once(ctx context.Context) error {
 		return fmt.Errorf("reading the BackupConfig secrets: %w", err)
 	}
 	walgClient := walg.NewClientFromBackupConfig(bcs, pgMajor)
+	if err := r.Copy.bind(archiveID(walgClient.Config())); err != nil {
+		return fmt.Errorf("binding the copy to the archive: %w", err)
+	}
 	limit := walRestoreTimeout(historyName(2), false)
 	if limit <= 0 {
 		limit = DefaultWALRestoreHistoryTimeout

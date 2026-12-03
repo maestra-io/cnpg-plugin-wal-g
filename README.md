@@ -104,7 +104,9 @@ The sidecar of a running instance therefore keeps a copy of the archive's histor
 the cluster's timeline up, in `walg-history-copy/<pg major>/` next to `PGDATA` on the data
 volume (it survives a pod restart; `/tmp` when that is not writable). It reads the archive at
 start and every minute: one `wal-fetch` of the first history file the archive lacked (a history
-file never changes, so copied files are not read again). When the storage does not answer a
+file never changes, so copied files are not read again). The copy is bound to the archive it was
+read from (endpoint and prefix): when the BackupConfig's storage changes, the next read drops it,
+and until then a lookup for the new archive does not use it. When the storage does not answer a
 history lookup (timeout or error, not "not found"):
 
 - the copy holds the file: it is served from the copy (any instance);
@@ -112,7 +114,7 @@ history lookup (timeout or error, not "not found"):
   the instance's own as CNPG recorded it: the plain timeout ("not found"). No timeline ID is
   picked there, PostgreSQL falls back to its own `pg_wal`, and a replica must not stop
   streaming to wait. A promoting instance whose own timeline CNPG has not recorded gets no
-  such answer; a copied file that cannot be read is treated as not copied;
+  such answer; a copied file that cannot be read is treated as not copied, and never as absent;
 - the promoting instance asks for a timeline above its own that CNPG recorded
   (`status.timelineID`): it exists, so the lookup waits for the storage;
 - the copy's last read is at most `WAL_RESTORE_HISTORY_COPY_MAX_AGE` old and the file is the

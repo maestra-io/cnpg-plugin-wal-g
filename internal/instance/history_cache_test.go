@@ -57,6 +57,7 @@ var _ = Describe("Timeline history copy", func() {
 
 	BeforeEach(func() {
 		hc = &historyCopy{dir: GinkgoT().TempDir()}
+		Expect(hc.bind("A")).To(Succeed())
 		archive = map[string]string{
 			"00000002.history": "1\t0/3000000\tno recovery target specified\n",
 			"00000003.history": "1\t0/3000000\tx\n2\t0/5000000\ty\n",
@@ -107,6 +108,18 @@ var _ = Describe("Timeline history copy", func() {
 			Expect(absent).To(Equal(uint32(2)))
 			Expect(time.Since(at)).To(BeNumerically(">", 59*time.Minute))
 			Expect(hc.has(2)).To(BeFalse())
+		})
+
+		It("drops a copy of another archive when bound to a new one", func() {
+			Expect(hc.refresh(context.Background(), 1, fetch)).To(Succeed())
+			Expect(hc.bind("A")).To(Succeed()) // same archive: kept
+			Expect(hc.has(2)).To(BeTrue())
+			Expect(hc.bind("B")).To(Succeed())
+			Expect(hc.boundTo("B")).To(BeTrue())
+			Expect(hc.boundTo("A")).To(BeFalse())
+			Expect(hc.list()).To(BeEmpty())
+			_, _, ok := hc.state()
+			Expect(ok).To(BeFalse())
 		})
 	})
 
@@ -167,6 +180,7 @@ var _ = Describe("Timeline history copy", func() {
 	Describe("historyFromCopy (a history lookup the storage did not answer)", func() {
 		var (
 			w        WALServiceImplementation
+			arch     string // the archive the lookup is for
 			dest     string
 			attempts int
 			answerAt int // the storage answers from this attempt on (0: never)
@@ -181,6 +195,7 @@ var _ = Describe("Timeline history copy", func() {
 		}
 		BeforeEach(func() {
 			w = WALServiceImplementation{PodName: "db-2"}
+			arch = "A"
 			dest = filepath.Join(GinkgoT().TempDir(), "RECOVERYHISTORY")
 			attempts, answerAt = 0, 0
 			historyWaitPause = time.Millisecond
@@ -190,7 +205,7 @@ var _ = Describe("Timeline history copy", func() {
 			historyWaits.Store(0) // a process-wide counter the metrics tests read
 		})
 		run := func(ctx context.Context, tli uint32, clusterTL int) (bool, error) {
-			_, served, err := w.historyFromCopy(ctx, logr.Discard(), hc, tli, guardCluster("db-1", "db-2", clusterTL, nil),
+			_, served, err := w.historyFromCopy(ctx, logr.Discard(), hc, arch, tli, guardCluster("db-1", "db-2", clusterTL, nil),
 				dest, &cmd.RunResult{}, timedOut, storage)
 			return served, err
 		}
@@ -215,6 +230,44 @@ var _ = Describe("Timeline history copy", func() {
 			served, err := run(context.Background(), 2, 1)
 			Expect(served).To(BeFalse())
 			Expect(err).NotTo(HaveOccurred()) // the storage's own answer, on the 2nd attempt
+			Expect(attempts).To(Equal(2))
+		})
+
+		It("waits on an unservable copied file that a stale read found missing", func() {
+			// a fresh read found 2 missing; then 2 was copied and the read of 3 failed: the record stays "2"
+			setState(2, time.Now())
+			partial := func(ctx context.Context, name, dest string) (bool, error) {
+				if name == "00000003.history" {
+					return false, errors.New("no answer")
+				}
+				return fetch(ctx, name, dest)
+			}
+			Expect(hc.refresh(context.Background(), 1, partial)).NotTo(Succeed())
+			absent, _, _ := hc.state()
+			Expect(absent).To(Equal(uint32(2)))
+			Expect(os.Chmod(hc.path(2), 0o000)).To(Succeed())
+			if _, rerr := os.ReadFile(hc.path(2)); rerr == nil {
+				Skip("running as a user that reads mode-000 files")
+			}
+			answerAt = 2
+			served, err := run(context.Background(), 2, 1)
+			Expect(served).To(BeFalse())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(attempts).To(Equal(2))
+		})
+
+		It("does not answer from a copy of another archive", func() {
+			Expect(hc.refresh(context.Background(), 1, fetch)).To(Succeed()) // archive A: 2, 3 copied, 4 absent
+			arch = "B"
+			answerAt = 2
+			served, err := run(context.Background(), 2, 1)
+			Expect(served).To(BeFalse()) // not A's 00000002.history
+			Expect(err).NotTo(HaveOccurred())
+			Expect(attempts).To(Equal(2))
+			attempts = 0
+			served, err = run(context.Background(), 4, 1)
+			Expect(served).To(BeFalse()) // nor A's "4 is absent"
+			Expect(err).NotTo(HaveOccurred())
 			Expect(attempts).To(Equal(2))
 		})
 
