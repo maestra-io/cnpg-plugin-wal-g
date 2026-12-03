@@ -87,6 +87,64 @@ bounded: there "not found" means the end of the archive and would finish the rec
 |---|---|---|---|
 | sidecar env (e.g. Cluster `spec.env`) | `WAL_RESTORE_TIMEOUT` | `120s` | limit of one WAL segment fetch; `0` = none |
 | sidecar env | `WAL_RESTORE_HISTORY_TIMEOUT` | `60s` | limit of one timeline history (`*.history`) fetch; `0` = none |
+| sidecar env | `WAL_RESTORE_HISTORY_COPY_MAX_AGE` | `1h` | see "Timeline history files" below |
+
+### Timeline history files
+
+At promotion PostgreSQL picks the new timeline ID as one past the newest `<TLI>.history`
+that `restore_command` finds (`findNewestTimeLine`), and CNPG's `wal-restore` turns every
+plugin error into exit status 1, which PostgreSQL reads as "not found". A history lookup
+answered "not found" because the storage did not answer would let the new primary reuse a
+timeline ID that an aborted promotion already archived: two histories under one ID, and with
+`WALG_PREVENT_WAL_OVERWRITE` the new primary can never archive its own `<TLI>.history`, so its
+archiving stops for good (history files are archived first). CNPG already refuses history
+files above `status.timelineID` to instances that are neither the primary nor the target.
+
+The sidecar of a running instance therefore keeps a copy of the archive's history files from
+the cluster's timeline up, in `walg-history-copy/<pg major>/` next to `PGDATA` on the data
+volume (it survives a pod restart; `/tmp` when that is not writable). It reads the archive at
+start and every minute: one `wal-fetch` of the first history file the archive lacked (a history
+file never changes, so copied files are not read again). The copy is bound to the archive it was
+read from (endpoint and prefix): when the BackupConfig's storage changes, the next read drops it,
+and until then a lookup for the new archive does not use it. When the storage does not answer a
+history lookup (timeout or error, not "not found"):
+
+- the copy holds the file: it is served from the copy (any instance);
+- the instance is neither the target nor the current primary, or the timeline is at or below
+  the instance's own as CNPG recorded it: the plain timeout ("not found"). No timeline ID is
+  picked there, PostgreSQL falls back to its own `pg_wal`, and a replica must not stop
+  streaming to wait. A promoting instance whose own timeline CNPG has not recorded gets no
+  such answer; a copied file that cannot be read is treated as not copied, and never as absent;
+- the promoting instance asks for a timeline above its own that CNPG recorded
+  (`status.timelineID`): it exists, so the lookup waits for the storage;
+- the copy's last read is at most `WAL_RESTORE_HISTORY_COPY_MAX_AGE` old and the file is the
+  first timeline ID the archive lacked then: "not found", as before;
+- otherwise (an older read, no read at all, a lookup past what the read covered) the lookup
+  **does not answer**: it asks the storage again until it answers. The promotion then waits
+  for the storage, as before v0.3.0-maestra.21. This is deliberate: a late primary is visible
+  and ends when the storage is back; a reused timeline ID is silent and stops archiving.
+
+What the copy can still miss: a history file archived after its last successful read by a
+promotion CNPG never recorded as the cluster's timeline. One minute is the pause between
+reads, not a bound on that window: a read takes up to the history timeout per file, and a
+read that fails for any reason (the Cluster, BackupConfig or Secret lookup, or the storage)
+leaves the previous one in use. The bound is `WAL_RESTORE_HISTORY_COPY_MAX_AGE` (1 h by
+default, which covers the 29-minute R2 outage of 01.12.2026): an older read rules nothing
+out. The sidecar logs every read that failed with the copy's age, and exports the age.
+
+Measured in kind (Cilium, CNPG 1.30.1, 3 instances, sync `any 1` required, storage
+blackholed, switchover; `hack/e2e/history-reuse-e2e.sh` is the CI version): with an archived
+orphan `00000002.history`, v0.3.0-maestra.22 selected timeline 2 (primary after 106 s), then
+could not archive (`00000002.history ... already archived, contents differ, unable to
+overwrite`) and the old primary crash-looped (`requested timeline 2 is not a child of this
+server's history`); this release served the copy and selected timeline 3 (primary after 121 s,
+first commit after 228 s instead of 183 s: more 15 s lookups on the target and the sync
+replica). Without an orphan both took 106 s to a primary and 182-183 s to the first commit.
+
+`cnpg_plugin_wal_g_wal_restore_history_copy_age_seconds` (-1: never read) and
+`cnpg_plugin_wal_g_wal_restore_history_waits_total` (storage retries of lookups the copy could not
+answer, cumulative: one blocked lookup counts once per retry) show the
+state; each served or withheld answer is logged.
 
 ## Storage availability check
 
