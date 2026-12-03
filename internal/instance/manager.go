@@ -26,6 +26,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/spf13/viper"
 	"github.com/wal-g/cnpg-plugin-wal-g/api/v1beta1"
+	"github.com/wal-g/cnpg-plugin-wal-g/internal/common"
 	"github.com/wal-g/cnpg-plugin-wal-g/internal/util/cmd"
 	"github.com/wal-g/cnpg-plugin-wal-g/pkg/resourcecachingclient"
 	"github.com/wal-g/cnpg-plugin-wal-g/pkg/version"
@@ -125,6 +126,20 @@ func Start(ctx context.Context) error {
 	if err := mgr.Add(&cmd.ZombieProcessReaper{}); err != nil {
 		setupLog.Error(err, "unable to create zombie process reaper runnable")
 		return err
+	}
+
+	if viper.GetString("mode") == common.PluginModeNormal {
+		sidecarHistoryCopy = &historyCopy{dir: historyCopyDir(viper.GetString("pgdata"), viper.GetInt("pg_major"))}
+		setupLog.Info("Timeline history copy", "dir", sidecarHistoryCopy.dir)
+		if err := mgr.Add(&historyCopyRefresher{
+			Client:    client,
+			Copy:      sidecarHistoryCopy,
+			Namespace: namespace,
+			Cluster:   viper.GetString("cluster-name"),
+		}); err != nil {
+			setupLog.Error(err, "unable to create the timeline history copy runnable")
+			return err
+		}
 	}
 
 	if err := mgr.Add(&CNPGI{

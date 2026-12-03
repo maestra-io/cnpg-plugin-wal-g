@@ -4,7 +4,8 @@ name: e2e (kind + CNPG + MinIO STS)
 # credentials, the R2 shape (key + secret + session token): WAL archiving,
 # backup-push, backup-list, wal-verify, credential rotation, restore into a new
 # Cluster, and a negative control without sessionToken.
-# See hack/e2e/sessiontoken-e2e.sh. A second job runs hack/e2e/switchover-e2e.sh.
+# See hack/e2e/sessiontoken-e2e.sh. A second job runs hack/e2e/switchover-e2e.sh,
+# a third hack/e2e/history-reuse-e2e.sh.
 #
 # Runs on PRs that change what goes into the image. workflow_dispatch works
 # once this file is on the default branch (GitHub reads dispatchable
@@ -152,4 +153,66 @@ jobs:
           path: |
             ${{ runner.temp }}/switchover-e2e
             switchover-cluster-dump.log
+          if-no-files-found: ignore
+
+  # The timeline history copy (internal/instance/history_cache.go): a switchover
+  # while the storage does not answer and the archive holds an orphan
+  # 00000002.history must not reuse timeline ID 2 (issues-maestra#1810).
+  # See hack/e2e/history-reuse-e2e.sh.
+  history-reuse:
+    name: kind + CNPG 1.30 promotion with a silent storage and an archived orphan history
+    # A fork PR gets no OIDC token, and the image needs nora: build only our own PRs and pushes.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write  # nora OIDC token for the image build
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # GitHub Releases through nora (packages.maestra.io): 3-day hold, issues-maestra#1649.
+      - name: kind through nora
+        uses: maestra-io/github-actions/nora-asset@a4ecbf696bc63094df4bbe9378bdf8fd170839e9 # v1.115.5
+        with:
+          path: github/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          sha256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+          bin: kind
+      - name: Tool versions
+        run: |
+          kind version; kubectl version --client; helm version; jq --version
+
+      # Base images, apt and Go modules through nora (issues-maestra#1649): a credential helper
+      # mints a fresh GitHub OIDC token per credential read, and the RUN-mount secret is a file
+      # refreshed every 60 s.
+      - name: nora docker credentials
+        run: bash .github/scripts/nora-docker-credentials.sh
+
+      - name: nora token for the image build
+        run: bash .github/scripts/packages-token.sh
+
+      - name: Build plugin image (runtime target, as release.yaml)
+        run: |
+          docker build --target=runtime \
+            --secret id=PRIVATE_PACKAGES_TOKEN,src="$PRIVATE_PACKAGES_TOKEN_FILE" \
+            --build-arg GIT_TAG=v0.0.0-e2e --build-arg GIT_COMMIT="${GITHUB_SHA::7}" \
+            -t "${IMAGE}" .
+
+      - name: Run history reuse e2e
+        env:
+          E2E_OUT: ${{ runner.temp }}/history-reuse-e2e
+        run: hack/e2e/history-reuse-e2e.sh
+
+      - name: Diagnostics
+        if: failure()
+        run: hack/e2e/history-reuse-e2e.sh diagnostics > history-reuse-cluster-dump.log 2>&1 || true
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: history-reuse-e2e-logs
+          path: |
+            ${{ runner.temp }}/history-reuse-e2e
+            history-reuse-cluster-dump.log
           if-no-files-found: ignore

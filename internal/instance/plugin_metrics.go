@@ -56,6 +56,8 @@ var (
 	backupDeletionRetainedByLockMetricName = buildFqName("backup_deletion_retained_by_lock")
 	backupDeletionFailingMetricName        = buildFqName("backup_deletion_failing")
 	walRestoreTimeoutsMetricName           = buildFqName("wal_restore_timeouts_total")
+	historyCopyAgeMetricName               = buildFqName("wal_restore_history_copy_age_seconds")
+	historyWaitsMetricName                 = buildFqName("wal_restore_history_waits_total")
 )
 
 func (m MetricsServerImplementation) GetCapabilities(
@@ -137,6 +139,18 @@ func (m MetricsServerImplementation) Define(
 				FqName: walRestoreTimeoutsMetricName,
 				Help: "WAL fetches (restore_command) killed by the WAL restore timeout and answered as 'not found', " +
 					"since the sidecar started",
+				ValueType: &metrics.MetricType{Type: metrics.MetricType_TYPE_COUNTER},
+			},
+			{
+				FqName: historyCopyAgeMetricName,
+				Help: "Seconds since the sidecar's copy of the archive's timeline history files last read the " +
+					"storage (-1: never, 0: no copy, as in recovery mode); above the copy's max age a history lookup the storage does not answer waits",
+				ValueType: &metrics.MetricType{Type: metrics.MetricType_TYPE_GAUGE},
+			},
+			{
+				FqName: historyWaitsMetricName,
+				Help: "Storage attempts of timeline history lookups that the history copy could not answer " +
+					"(a promotion waiting for the storage), since the sidecar started",
 				ValueType: &metrics.MetricType{Type: metrics.MetricType_TYPE_COUNTER},
 			},
 		},
@@ -224,6 +238,14 @@ func (m MetricsServerImplementation) Collect(
 			{
 				FqName: walRestoreTimeoutsMetricName,
 				Value:  float64(walRestoreTimeouts.Load()),
+			},
+			{
+				FqName: historyCopyAgeMetricName,
+				Value:  sidecarHistoryCopy.age().Seconds(),
+			},
+			{
+				FqName: historyWaitsMetricName,
+				Value:  float64(historyWaits.Load()),
 			},
 			{
 				FqName: firstRecoverabilityPointMetricName,

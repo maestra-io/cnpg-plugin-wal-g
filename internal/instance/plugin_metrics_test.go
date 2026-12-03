@@ -105,7 +105,7 @@ var _ = Describe("MetricsServerImplementation", func() {
 
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).NotTo(BeNil())
-			Expect(result.Metrics).To(HaveLen(11))
+			Expect(result.Metrics).To(HaveLen(13))
 
 			// Verify all expected metrics are defined
 			metricNames := make(map[string]bool)
@@ -114,7 +114,7 @@ var _ = Describe("MetricsServerImplementation", func() {
 				Expect(metric.Help).NotTo(BeEmpty())
 				Expect(metric.ValueType).NotTo(BeNil())
 				wantType := metrics.MetricType_TYPE_GAUGE
-				if metric.FqName == walRestoreTimeoutsMetricName {
+				if metric.FqName == walRestoreTimeoutsMetricName || metric.FqName == historyWaitsMetricName {
 					wantType = metrics.MetricType_TYPE_COUNTER
 				}
 				Expect(metric.ValueType.Type).To(Equal(wantType))
@@ -131,6 +131,8 @@ var _ = Describe("MetricsServerImplementation", func() {
 			Expect(metricNames).To(HaveKey(backupDeletionRetainedByLockMetricName))
 			Expect(metricNames).To(HaveKey(backupDeletionFailingMetricName))
 			Expect(metricNames).To(HaveKey(walRestoreTimeoutsMetricName))
+			Expect(metricNames).To(HaveKey(historyCopyAgeMetricName))
+			Expect(metricNames).To(HaveKey(historyWaitsMetricName))
 		})
 	})
 
@@ -165,7 +167,7 @@ var _ = Describe("MetricsServerImplementation", func() {
 
 				Expect(err).NotTo(HaveOccurred())
 				Expect(result).NotTo(BeNil())
-				Expect(result.Metrics).To(HaveLen(11))
+				Expect(result.Metrics).To(HaveLen(13))
 
 				// Verify storage metrics are zero when ConsumedStorage is nil
 				for _, metric := range result.Metrics {
@@ -629,7 +631,7 @@ var _ = Describe("MetricsServerImplementation", func() {
 
 				Expect(err).NotTo(HaveOccurred())
 				Expect(result).NotTo(BeNil())
-				Expect(result.Metrics).To(HaveLen(11))
+				Expect(result.Metrics).To(HaveLen(13))
 
 				// All metrics should have zero values
 				for _, metric := range result.Metrics {

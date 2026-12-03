@@ -82,5 +82,12 @@ func NewInstanceSubcommand() *cobra.Command {
 	_ = viper.BindPFlag(instance.WALRestoreHistoryTimeoutKey, cmd.Flags().Lookup(instance.WALRestoreHistoryTimeoutKey))
 	_ = viper.BindEnv(instance.WALRestoreHistoryTimeoutKey, "WAL_RESTORE_HISTORY_TIMEOUT")
 
+	cmd.Flags().Duration(instance.WALRestoreHistoryCopyMaxAgeKey, instance.DefaultWALRestoreHistoryCopyMaxAge,
+		"how old the sidecar's copy of the archive's timeline history files may be for it to answer 'not found' "+
+			"for a history file the storage does not answer; with an older copy the lookup waits for the storage, "+
+			"so a promotion never reuses a timeline ID the archive holds [env WAL_RESTORE_HISTORY_COPY_MAX_AGE]")
+	_ = viper.BindPFlag(instance.WALRestoreHistoryCopyMaxAgeKey, cmd.Flags().Lookup(instance.WALRestoreHistoryCopyMaxAgeKey))
+	_ = viper.BindEnv(instance.WALRestoreHistoryCopyMaxAgeKey, "WAL_RESTORE_HISTORY_COPY_MAX_AGE")
+
 	return cmd
 }

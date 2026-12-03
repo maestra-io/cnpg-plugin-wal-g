@@ -333,6 +333,16 @@ func (w WALServiceImplementation) Restore(
 		result, err = fetch(childrenCtx)
 	}
 
+	if tli := historyTLI(request.SourceWalName); tli > 0 && err != nil && sidecarHistoryCopy != nil &&
+		result.State().ExitCode() != walFetchNotFoundExitCode {
+		var served bool
+		result, served, err = w.historyFromCopy(childrenCtx, logger, sidecarHistoryCopy, tli, cluster,
+			request.DestinationFileName, result, err, fetch)
+		if served {
+			return &wal.WALRestoreResult{}, nil
+		}
+	}
+
 	logger = logger.WithValues("stdout", string(result.Stdout()), "stderr", string(result.Stderr()))
 
 	if errors.Is(err, errWALFetchTimeout) {
@@ -357,6 +367,60 @@ func (w WALServiceImplementation) Restore(
 	}
 	logger.Info(fmt.Sprintf("Successful run wal-g fetch %s %s", request.SourceWalName, request.DestinationFileName))
 	return &wal.WALRestoreResult{}, nil
+}
+
+// historyFromCopy handles a history lookup (timeline tli) the storage did not
+// answer (timeout or error, not "not found"); see history_cache.go. It serves
+// the copied file (served=true), passes the storage's answer on when the copy
+// says "absent" or the timeline is not above the cluster's, and otherwise asks
+// the storage again until it answers or the request ends.
+func (w WALServiceImplementation) historyFromCopy(
+	ctx context.Context,
+	logger logr.Logger,
+	hc *historyCopy,
+	tli uint32,
+	fromRequest *cnpgv1.Cluster,
+	dest string,
+	result *cmd.RunResult,
+	err error,
+	fetch func(ctx context.Context) (*cmd.RunResult, error),
+) (*cmd.RunResult, bool, error) {
+	name := historyName(tli)
+	for attempt := 1; ; attempt++ {
+		promoting, ownTL, clusterTL := lookupState(w.PodName, fromRequest, w.liveCluster(ctx, fromRequest))
+		a := hc.answer(historyLookup{tli, promoting, ownTL, clusterTL, historyCopyMaxAge()})
+		switch a {
+		case historyCopied:
+			if serr := hc.serve(tli, dest); serr != nil {
+				// the copied file is there but unreadable: the storage's own answer
+				logger.Error(serr, "Cannot serve "+name+" from the sidecar's history copy")
+				return result, false, err
+			}
+			logger.Info(fmt.Sprintf("The storage did not answer for %s (%v): served the sidecar's copy of it", name, err),
+				"copyAge", hc.age().Round(time.Second).String())
+			return result, true, nil
+		case historyAbsent, historyPlain:
+			logger.Info(fmt.Sprintf("The storage did not answer for %s; the history copy says: %s", name, a),
+				"copyAge", hc.age().Round(time.Second).String(), "clusterTimeline", clusterTL, "ownTimeline", ownTL)
+			return result, false, err
+		}
+		historyWaits.Add(1)
+		logger.Info(fmt.Sprintf(
+			"The storage did not answer for %s (%v) and the sidecar's history copy cannot rule out that the archive "+
+				"holds it (%s; copy age %s, limit %s): not answering 'not found', which would let this promotion "+
+				"reuse that timeline ID; asking the storage again (attempt %d)",
+			name, err, a, hc.age().Round(time.Second), historyCopyMaxAge(), attempt+1),
+			"clusterTimeline", clusterTL, "ownTimeline", ownTL)
+		select {
+		case <-ctx.Done():
+			return result, false, err
+		case <-time.After(historyWaitPause):
+		}
+		result, err = fetch(ctx)
+		if err == nil || result.State().ExitCode() == walFetchNotFoundExitCode || ctx.Err() != nil {
+			return result, false, err
+		}
+	}
 }
 
 // liveCluster returns the Cluster as the sidecar's own watch cache has it,
