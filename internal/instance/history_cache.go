@@ -256,7 +256,9 @@ func (h *historyCopy) answer(l historyLookup) historyCopyAnswer {
 func (h *historyCopy) answerWithoutFile(l historyLookup) historyCopyAnswer {
 	absent, at, ok := h.state()
 	switch {
-	case !l.promoting || l.tli <= l.ownTL:
+	// timeline 1 has no history file, yet a promotion from it asks for one
+	// (writeTimeLineHistory copies the parent's): never in the archive
+	case !l.promoting || l.tli <= max(l.ownTL, 1):
 		return historyPlain
 	case l.tli <= l.clusterTL:
 		return historyExists

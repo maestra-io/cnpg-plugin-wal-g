@@ -146,6 +146,7 @@ var _ = Describe("Timeline history copy", func() {
 			Expect(hc.answer(historyLookup{2, true, 0, 3, time.Hour})).To(Equal(historyExists))
 			Expect(hc.answer(historyLookup{3, true, 0, 2, time.Hour})).To(Equal(historyAbsent))
 			Expect(hc.answer(historyLookup{2, false, 0, 2, time.Hour})).To(Equal(historyPlain)) // not promoting
+			Expect(hc.answer(historyLookup{1, true, 0, 1, time.Hour})).To(Equal(historyPlain))  // the parent 00000001.history: never archived
 		})
 		It("takes the max age from the configuration", func() {
 			Expect(historyCopyMaxAge()).To(Equal(DefaultWALRestoreHistoryCopyMaxAge))
