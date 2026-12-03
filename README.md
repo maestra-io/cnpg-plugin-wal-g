@@ -140,7 +140,8 @@ first commit after 228 s instead of 183 s: more 15 s lookups on the target and t
 replica). Without an orphan both took 106 s to a primary and 182-183 s to the first commit.
 
 `cnpg_plugin_wal_g_wal_restore_history_copy_age_seconds` (-1: never read) and
-`cnpg_plugin_wal_g_wal_restore_history_waits_total` (lookups waiting for the storage) show the
+`cnpg_plugin_wal_g_wal_restore_history_waits_total` (storage retries of lookups the copy could not
+answer, cumulative: one blocked lookup counts once per retry) show the
 state; each served or withheld answer is logged.
 
 ## Storage availability check
