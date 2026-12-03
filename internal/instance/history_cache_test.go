@@ -138,7 +138,14 @@ var _ = Describe("Timeline history copy", func() {
 		It("leaves other instances and timelines at or below the instance's own to the plain timeout", func() {
 			Expect(hc.answer(historyLookup{2, false, 1, 1, time.Hour})).To(Equal(historyPlain)) // a replica's rescan
 			Expect(hc.answer(historyLookup{3, true, 3, 3, time.Hour})).To(Equal(historyPlain))  // its own timeline
-			Expect(hc.answer(historyLookup{2, true, 0, 3, time.Hour})).To(Equal(historyPlain))  // own unknown: the cluster's
+		})
+		It("rules nothing out for a promoting instance whose own timeline CNPG never recorded", func() {
+			// actual timeline 1, cluster on 2 after an aborted promotion: 00000002.history is in the archive
+			setState(3, time.Now())
+			Expect(hc.answer(historyLookup{2, true, 0, 2, time.Hour})).To(Equal(historyExists))
+			Expect(hc.answer(historyLookup{2, true, 0, 3, time.Hour})).To(Equal(historyExists))
+			Expect(hc.answer(historyLookup{3, true, 0, 2, time.Hour})).To(Equal(historyAbsent))
+			Expect(hc.answer(historyLookup{2, false, 0, 2, time.Hour})).To(Equal(historyPlain)) // not promoting
 		})
 		It("takes the max age from the configuration", func() {
 			Expect(historyCopyMaxAge()).To(Equal(DefaultWALRestoreHistoryCopyMaxAge))
@@ -194,6 +201,32 @@ var _ = Describe("Timeline history copy", func() {
 			Expect(served).To(BeTrue())
 			b, _ := os.ReadFile(dest)
 			Expect(string(b)).To(Equal(archive["00000002.history"]))
+			Expect(attempts).To(BeZero())
+		})
+
+		It("waits for the storage when the copied file cannot be served to a promotion", func() {
+			Expect(hc.refresh(context.Background(), 1, fetch)).To(Succeed())
+			Expect(os.Chmod(hc.path(2), 0o000)).To(Succeed())
+			if _, rerr := os.ReadFile(hc.path(2)); rerr == nil {
+				Skip("running as a user that reads mode-000 files")
+			}
+			answerAt = 2
+			served, err := run(context.Background(), 2, 1)
+			Expect(served).To(BeFalse())
+			Expect(err).NotTo(HaveOccurred()) // the storage's own answer, on the 2nd attempt
+			Expect(attempts).To(Equal(2))
+		})
+
+		It("leaves an unservable copied file to the plain timeout on a replica", func() {
+			Expect(hc.refresh(context.Background(), 1, fetch)).To(Succeed())
+			Expect(os.Chmod(hc.path(2), 0o000)).To(Succeed())
+			if _, rerr := os.ReadFile(hc.path(2)); rerr == nil {
+				Skip("running as a user that reads mode-000 files")
+			}
+			w.PodName = "db-3"
+			served, err := run(context.Background(), 2, 1)
+			Expect(served).To(BeFalse())
+			Expect(err).To(MatchError(errWALFetchTimeout))
 			Expect(attempts).To(BeZero())
 		})
 

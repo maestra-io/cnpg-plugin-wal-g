@@ -53,7 +53,8 @@ import (
 // of the pod. When the storage does not answer a history lookup:
 //   - the copy holds the file: it is served from there (any instance);
 //   - an instance that is neither the target nor the current primary, or a
-//     timeline at or below the instance's own: the plain timeout ("not found";
+//     timeline at or below the instance's own as CNPG recorded it (an unrecorded
+//     own timeline rules nothing out): the plain timeout ("not found";
 //     such a lookup does not pick a timeline ID, PostgreSQL falls back to its
 //     pg_wal, and a replica must not wait here: it would stop streaming);
 //   - the promoting instance, a timeline above its own but at or below the
@@ -65,9 +66,11 @@ import (
 //     it does. The promotion then waits for the storage, as before
 //     v0.3.0-maestra.21: a late primary rather than a reused timeline ID.
 //
-// The copy can still miss a history file archived after its last read (at
-// most HistoryCopyRefreshInterval before the storage stopped answering this
-// instance) that CNPG never recorded as the cluster's timeline.
+// The copy can still miss a history file archived after its last successful
+// read that CNPG never recorded as the cluster's timeline. Reads are
+// HistoryCopyRefreshInterval apart while they succeed; a read that fails for
+// any reason (the Cluster, BackupConfig or Secret lookup, the storage) keeps
+// the previous one in use until WALRestoreHistoryCopyMaxAge.
 const (
 	// WALRestoreHistoryCopyMaxAgeKey is the viper key (sidecar flag / env) of
 	// how old the copy's last successful read of the archive may be for the
@@ -242,15 +245,18 @@ type historyLookup struct {
 
 // answer says what the copy knows of a history lookup.
 func (h *historyCopy) answer(l historyLookup) historyCopyAnswer {
-	ownTL := l.ownTL
-	if ownTL == 0 {
-		ownTL = l.clusterTL
+	if h.has(l.tli) {
+		return historyCopied
 	}
+	return h.answerWithoutFile(l)
+}
+
+// answerWithoutFile is answer for a file the copy lacks or cannot serve. An
+// unknown own timeline (0) rules nothing out: such a promotion waits.
+func (h *historyCopy) answerWithoutFile(l historyLookup) historyCopyAnswer {
 	absent, at, ok := h.state()
 	switch {
-	case h.has(l.tli):
-		return historyCopied
-	case !l.promoting || l.tli <= ownTL:
+	case !l.promoting || l.tli <= l.ownTL:
 		return historyPlain
 	case l.tli <= l.clusterTL:
 		return historyExists

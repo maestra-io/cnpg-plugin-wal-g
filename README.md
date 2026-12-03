@@ -109,8 +109,10 @@ history lookup (timeout or error, not "not found"):
 
 - the copy holds the file: it is served from the copy (any instance);
 - the instance is neither the target nor the current primary, or the timeline is at or below
-  the instance's own: the plain timeout ("not found"). No timeline ID is picked there,
-  PostgreSQL falls back to its own `pg_wal`, and a replica must not stop streaming to wait;
+  the instance's own as CNPG recorded it: the plain timeout ("not found"). No timeline ID is
+  picked there, PostgreSQL falls back to its own `pg_wal`, and a replica must not stop
+  streaming to wait. A promoting instance whose own timeline CNPG has not recorded gets no
+  such answer; a copied file that cannot be read is treated as not copied;
 - the promoting instance asks for a timeline above its own that CNPG recorded
   (`status.timelineID`): it exists, so the lookup waits for the storage;
 - the copy's last read is at most `WAL_RESTORE_HISTORY_COPY_MAX_AGE` old and the file is the
@@ -120,12 +122,13 @@ history lookup (timeout or error, not "not found"):
   for the storage, as before v0.3.0-maestra.21. This is deliberate: a late primary is visible
   and ends when the storage is back; a reused timeline ID is silent and stops archiving.
 
-What the copy can still miss: a history file archived after its last read (at most one
-refresh interval, 1 min, before the storage stopped answering this instance) by a promotion
-CNPG never recorded as the cluster's timeline. Such a promotion was aborted within that
-minute, and the instance promoting next lost the storage within the same minute; the max age
-(1 h covers the 29-minute R2 outage of 01.12.2026) bounds how old a read may be to rule a file
-out at all.
+What the copy can still miss: a history file archived after its last successful read by a
+promotion CNPG never recorded as the cluster's timeline. One minute is the pause between
+reads, not a bound on that window: a read takes up to the history timeout per file, and a
+read that fails for any reason (the Cluster, BackupConfig or Secret lookup, or the storage)
+leaves the previous one in use. The bound is `WAL_RESTORE_HISTORY_COPY_MAX_AGE` (1 h by
+default, which covers the 29-minute R2 outage of 01.12.2026): an older read rules nothing
+out. The sidecar logs every read that failed with the copy's age, and exports the age.
 
 Measured in kind (Cilium, CNPG 1.30.1, 3 instances, sync `any 1` required, storage
 blackholed, switchover; `hack/e2e/history-reuse-e2e.sh` is the CI version): with an archived

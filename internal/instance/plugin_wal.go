@@ -372,7 +372,7 @@ func (w WALServiceImplementation) Restore(
 // historyFromCopy handles a history lookup (timeline tli) the storage did not
 // answer (timeout or error, not "not found"); see history_cache.go. It serves
 // the copied file (served=true), passes the storage's answer on when the copy
-// says "absent" or the timeline is not above the cluster's, and otherwise asks
+// says "absent" or the lookup does not pick a timeline ID, and otherwise asks
 // the storage again until it answers or the request ends.
 func (w WALServiceImplementation) historyFromCopy(
 	ctx context.Context,
@@ -388,17 +388,21 @@ func (w WALServiceImplementation) historyFromCopy(
 	name := historyName(tli)
 	for attempt := 1; ; attempt++ {
 		promoting, ownTL, clusterTL := lookupState(w.PodName, fromRequest, w.liveCluster(ctx, fromRequest))
-		a := hc.answer(historyLookup{tli, promoting, ownTL, clusterTL, historyCopyMaxAge()})
-		switch a {
-		case historyCopied:
-			if serr := hc.serve(tli, dest); serr != nil {
-				// the copied file is there but unreadable: the storage's own answer
-				logger.Error(serr, "Cannot serve "+name+" from the sidecar's history copy")
-				return result, false, err
+		lookup := historyLookup{tli, promoting, ownTL, clusterTL, historyCopyMaxAge()}
+		a := hc.answer(lookup)
+		if a == historyCopied {
+			serr := hc.serve(tli, dest)
+			if serr == nil {
+				logger.Info(fmt.Sprintf("The storage did not answer for %s (%v): served the sidecar's copy of it", name, err),
+					"copyAge", hc.age().Round(time.Second).String())
+				return result, true, nil
 			}
-			logger.Info(fmt.Sprintf("The storage did not answer for %s (%v): served the sidecar's copy of it", name, err),
-				"copyAge", hc.age().Round(time.Second).String())
-			return result, true, nil
+			// The archive holds the file and the copy cannot hand it over: a
+			// promotion must not read that as "not found".
+			logger.Error(serr, "Cannot serve "+name+" from the sidecar's history copy")
+			a = hc.answerWithoutFile(lookup)
+		}
+		switch a {
 		case historyAbsent, historyPlain:
 			logger.Info(fmt.Sprintf("The storage did not answer for %s; the history copy says: %s", name, a),
 				"copyAge", hc.age().Round(time.Second).String(), "clusterTimeline", clusterTL, "ownTimeline", ownTL)

@@ -272,7 +272,8 @@ wait_for "pg-1 streams timeline 3" 600 replica_streams pg-1
 wait_for "pg-3 streams timeline 3" 600 replica_streams pg-3
 archived_on_tl3() {
     psql_in pg-2 "select pg_switch_wal()" >/dev/null
-    [[ $(psql_in pg-2 "select coalesce(last_archived_wal, '') from pg_stat_archiver") == 00000003* ]]
+    # a segment, not 00000003.history: last_archived_wal names history files too
+    [[ $(psql_in pg-2 "select coalesce(last_archived_wal, '') from pg_stat_archiver") =~ ^00000003[0-9A-F]{16}$ ]]
 }
 wait_for "pg-2 archives segments of timeline 3" 300 archived_on_tl3
 # 00000003.history failed while the storage was silent (last_failed_wal keeps that); what must not happen is a
