@@ -1,0 +1,5 @@
+# Upstream (wal-g/cnpg-plugin-wal-g) files this fork does not run on main, deleted on purpose (issues-maestra#1858).
+# Releases come from the maestra/vX.Y.Z branches: their "Release (Maestra)" workflow publishes to ECR on
+# v*-maestra.* tags; upstream's release.yaml (GitHub release + ghcr.io/wal-g) cannot publish from this fork.
+# Whoever merges upstream into main git-rms these paths again and reviews every new upstream workflow.
+.github/workflows/release.yaml
