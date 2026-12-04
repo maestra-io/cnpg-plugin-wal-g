@@ -84,6 +84,12 @@ func NewOperatorCmd() *cobra.Command {
 		"Instance plugin image (with tag) to inject into postgres pod spec as a sidecar)")
 	_ = viper.BindPFlag("cnpg-i-pg-sidecar-image", cmd.Flags().Lookup("cnpg-i-pg-sidecar-image"))
 
+	cmd.Flags().String(operator.SidecarChannelsConfigMapKey, "",
+		"<namespace>/<name> of the ConfigMap that maps sidecar channels (Cluster plugin parameter sidecarChannel, "+
+			"default stable) to sidecar image tags, plus paused: \"true\" to stop a sidecar roll. Empty: "+
+			"--cnpg-i-pg-sidecar-image for every Cluster.")
+	_ = viper.BindPFlag(operator.SidecarChannelsConfigMapKey, cmd.Flags().Lookup(operator.SidecarChannelsConfigMapKey))
+
 	cmd.Flags().Duration(operator.StorageCheckTimeoutKey, walg.DefaultStorageCheckTimeout,
 		"Budget of a single 'wal-g st check read|write' call of the BackupConfig status check. "+
 			"A failed check is retried once (5s later) before StorageReadable/StorageWritable go False.")

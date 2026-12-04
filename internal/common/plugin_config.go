@@ -132,9 +132,20 @@ func GetSidecarImage(cluster *cnpgv1.Cluster, defaultImage string) string {
 		return defaultImage
 	}
 	tag, ok := pluginConfig.Parameters[SidecarImageTagParameter]
-	if !ok || !sidecarImageTagPattern.MatchString(tag) {
+	if !ok || !IsSidecarImageTag(tag) {
 		return defaultImage
 	}
+	return SidecarImageWithTag(defaultImage, tag)
+}
+
+// IsSidecarImageTag reports whether tag is a release tag (vX.Y.Z[-suffix]).
+func IsSidecarImageTag(tag string) bool {
+	return sidecarImageTagPattern.MatchString(tag)
+}
+
+// SidecarImageWithTag returns the repository of defaultImage with tag. When the result equals
+// defaultImage (same repository, same tag, no digest), no instance pod sees a PodSpec change.
+func SidecarImageWithTag(defaultImage, tag string) string {
 	repository := strings.SplitN(defaultImage, "@", 2)[0]
 	if i := strings.LastIndex(repository, ":"); i > strings.LastIndex(repository, "/") {
 		repository = repository[:i]

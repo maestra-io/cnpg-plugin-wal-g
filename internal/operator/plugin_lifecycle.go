@@ -29,7 +29,6 @@ import (
 	"github.com/cloudnative-pg/cnpg-i-machinery/pkg/pluginhelper/object"
 	"github.com/cloudnative-pg/cnpg-i/pkg/lifecycle"
 	"github.com/go-logr/logr"
-	"github.com/spf13/viper"
 	"github.com/wal-g/cnpg-plugin-wal-g/api/v1beta1"
 	"github.com/wal-g/cnpg-plugin-wal-g/internal/common"
 	batchv1 "k8s.io/api/batch/v1"
@@ -152,11 +151,18 @@ func (impl LifecycleImplementation) reconcilePod(
 		return &lifecycle.OperatorLifecycleResponse{}, nil
 	}
 
+	sidecarImage, err := resolveSidecarImage(ctx, impl.Client, cluster, pod.Name,
+		request.OperationType.Type == lifecycle.OperatorOperationType_TYPE_EVALUATE)
+	if err != nil {
+		return nil, err
+	}
+
 	if err := reconcilePodSpecWithPluginSidecar(
 		cluster,
 		backupConfig,
 		&mutatedPod.Spec,
 		"postgres",
+		sidecarImage,
 		make([]corev1.EnvVar, 0),
 	); err != nil {
 		return nil, fmt.Errorf("while reconciling pod spec for pod: %w", err)
@@ -205,11 +211,17 @@ func (impl LifecycleImplementation) reconcileJob(
 
 	mutatedJob := job.DeepCopy()
 
+	sidecarImage, err := resolveSidecarImage(ctx, impl.Client, cluster, "", false)
+	if err != nil {
+		return nil, err
+	}
+
 	if err := reconcilePodSpecWithPluginSidecar(
 		cluster,
 		recoveryBackupConfig,
 		&mutatedJob.Spec.Template.Spec,
 		"full-recovery",
+		sidecarImage,
 		make([]corev1.EnvVar, 0),
 	); err != nil {
 		return nil, fmt.Errorf("while reconciling pod spec for job: %w", err)
@@ -232,6 +244,7 @@ func reconcilePodSpecWithPluginSidecar(
 	backupConfig *v1beta1.BackupConfig,
 	spec *corev1.PodSpec,
 	jobRole string,
+	sidecarImage string,
 	additionalEnvs []corev1.EnvVar,
 ) error {
 	pgMajorVersion, err := cluster.GetPostgresqlMajorVersion()
@@ -261,7 +274,7 @@ func reconcilePodSpecWithPluginSidecar(
 
 	sidecarConfig := corev1.Container{}
 	sidecarConfig.Name = "plugin-wal-g"
-	sidecarConfig.Image = common.GetSidecarImage(cluster, viper.GetString("cnpg-i-pg-sidecar-image"))
+	sidecarConfig.Image = sidecarImage
 	sidecarConfig.ImagePullPolicy = cluster.Spec.ImagePullPolicy
 	if jobRole == "full-recovery" {
 		sidecarConfig.Args = []string{"instance", "--mode", "recovery"}

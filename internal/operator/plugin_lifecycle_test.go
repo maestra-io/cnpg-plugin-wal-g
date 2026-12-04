@@ -547,7 +547,7 @@ var _ = Describe("LifecycleImplementation", func() {
 				},
 			}
 
-			err := reconcilePodSpecWithPluginSidecar(testCluster, testBackupConfig, podSpec, "postgres", nil)
+			err := reconcilePodSpecWithPluginSidecar(testCluster, testBackupConfig, podSpec, "postgres", common.GetSidecarImage(testCluster, viper.GetString("cnpg-i-pg-sidecar-image")), nil)
 			Expect(err).NotTo(HaveOccurred())
 
 			// Check that the sidecar container was added
@@ -597,7 +597,7 @@ var _ = Describe("LifecycleImplementation", func() {
 				},
 			}
 
-			err := reconcilePodSpecWithPluginSidecar(testCluster, testBackupConfig, podSpec, "full-recovery", nil)
+			err := reconcilePodSpecWithPluginSidecar(testCluster, testBackupConfig, podSpec, "full-recovery", common.GetSidecarImage(testCluster, viper.GetString("cnpg-i-pg-sidecar-image")), nil)
 			Expect(err).NotTo(HaveOccurred())
 
 			// Check that the sidecar container was added with recovery mode
@@ -625,7 +625,7 @@ var _ = Describe("LifecycleImplementation", func() {
 				},
 			}
 
-			err := reconcilePodSpecWithPluginSidecar(testCluster, testBackupConfig, podSpec, "postgres", nil)
+			err := reconcilePodSpecWithPluginSidecar(testCluster, testBackupConfig, podSpec, "postgres", common.GetSidecarImage(testCluster, viper.GetString("cnpg-i-pg-sidecar-image")), nil)
 			Expect(err).NotTo(HaveOccurred())
 
 			// Check that the environment variables were merged
@@ -658,7 +658,7 @@ var _ = Describe("LifecycleImplementation", func() {
 				},
 			}
 
-			err := reconcilePodSpecWithPluginSidecar(testCluster, testBackupConfig, podSpec, "postgres", additionalEnvs)
+			err := reconcilePodSpecWithPluginSidecar(testCluster, testBackupConfig, podSpec, "postgres", common.GetSidecarImage(testCluster, viper.GetString("cnpg-i-pg-sidecar-image")), additionalEnvs)
 			Expect(err).NotTo(HaveOccurred())
 
 			// Check that the additional environment variables were added
@@ -673,7 +673,7 @@ var _ = Describe("LifecycleImplementation", func() {
 	Describe("sidecarReadOnlyRootFilesystem", func() {
 		It("is off without the parameter: writable root, no /tmp volume", func() {
 			podSpec := &corev1.PodSpec{Containers: []corev1.Container{{Name: "postgres"}}}
-			Expect(reconcilePodSpecWithPluginSidecar(testCluster, testBackupConfig, podSpec, "postgres", nil)).To(Succeed())
+			Expect(reconcilePodSpecWithPluginSidecar(testCluster, testBackupConfig, podSpec, "postgres", common.GetSidecarImage(testCluster, viper.GetString("cnpg-i-pg-sidecar-image")), nil)).To(Succeed())
 			Expect(podSpec.InitContainers[0].SecurityContext.ReadOnlyRootFilesystem).To(Equal(ptr.To(false)))
 			Expect(podSpec.Volumes).NotTo(ContainElement(HaveField("Name", "plugin-wal-g-tmp")))
 			Expect(podSpec.InitContainers[0].VolumeMounts).NotTo(ContainElement(HaveField("MountPath", "/tmp")))
@@ -684,7 +684,7 @@ var _ = Describe("LifecycleImplementation", func() {
 				cluster := testCluster.DeepCopy()
 				cluster.Spec.Plugins[0].Parameters["sidecarReadOnlyRootFilesystem"] = value
 				podSpec := &corev1.PodSpec{Containers: []corev1.Container{{Name: "postgres"}}}
-				Expect(reconcilePodSpecWithPluginSidecar(cluster, testBackupConfig, podSpec, "postgres", nil)).To(Succeed())
+				Expect(reconcilePodSpecWithPluginSidecar(cluster, testBackupConfig, podSpec, "postgres", common.GetSidecarImage(cluster, viper.GetString("cnpg-i-pg-sidecar-image")), nil)).To(Succeed())
 				Expect(podSpec.InitContainers[0].SecurityContext.ReadOnlyRootFilesystem).To(Equal(ptr.To(false)))
 				Expect(podSpec.Volumes).NotTo(ContainElement(HaveField("Name", "plugin-wal-g-tmp")))
 			},
@@ -697,7 +697,7 @@ var _ = Describe("LifecycleImplementation", func() {
 			for _, role := range []string{"postgres", "full-recovery"} {
 				podSpec := &corev1.PodSpec{Containers: []corev1.Container{{Name: role,
 					VolumeMounts: []corev1.VolumeMount{{Name: "pgdata", MountPath: "/var/lib/postgresql/data"}}}}}
-				Expect(reconcilePodSpecWithPluginSidecar(cluster, testBackupConfig, podSpec, role, nil)).To(Succeed())
+				Expect(reconcilePodSpecWithPluginSidecar(cluster, testBackupConfig, podSpec, role, common.GetSidecarImage(cluster, viper.GetString("cnpg-i-pg-sidecar-image")), nil)).To(Succeed())
 				sidecar := podSpec.InitContainers[0]
 				Expect(sidecar.SecurityContext.ReadOnlyRootFilesystem).To(Equal(ptr.To(true)))
 				Expect(sidecar.VolumeMounts).To(ContainElement(corev1.VolumeMount{Name: "plugin-wal-g-tmp", MountPath: "/tmp"}))
@@ -708,7 +708,7 @@ var _ = Describe("LifecycleImplementation", func() {
 				Expect(podSpec.Containers[0].VolumeMounts).NotTo(ContainElement(HaveField("MountPath", "/tmp")))
 
 				// a second pass (sidecar already present) adds nothing twice
-				Expect(reconcilePodSpecWithPluginSidecar(cluster, testBackupConfig, podSpec, role, nil)).To(Succeed())
+				Expect(reconcilePodSpecWithPluginSidecar(cluster, testBackupConfig, podSpec, role, common.GetSidecarImage(cluster, viper.GetString("cnpg-i-pg-sidecar-image")), nil)).To(Succeed())
 				n := 0
 				for _, v := range podSpec.Volumes {
 					if v.Name == "plugin-wal-g-tmp" {
@@ -728,7 +728,7 @@ var _ = Describe("LifecycleImplementation", func() {
 
 		It("gates the main containers on the CNPG-I socket of a native sidecar", func() {
 			podSpec := newPodSpec()
-			Expect(reconcilePodSpecWithPluginSidecar(testCluster, testBackupConfig, podSpec, "postgres", nil)).To(Succeed())
+			Expect(reconcilePodSpecWithPluginSidecar(testCluster, testBackupConfig, podSpec, "postgres", common.GetSidecarImage(testCluster, viper.GetString("cnpg-i-pg-sidecar-image")), nil)).To(Succeed())
 
 			Expect(podSpec.InitContainers).To(HaveLen(1))
 			sidecar := podSpec.InitContainers[0]
@@ -786,7 +786,7 @@ echo 'unknown command "healthcheck" for "cnpg-plugin-wal-g"'; exit 1`, 0, ""),
 
 		It("is set on the recovery job's sidecar too", func() {
 			podSpec := &corev1.PodSpec{Containers: []corev1.Container{{Name: "full-recovery"}}}
-			Expect(reconcilePodSpecWithPluginSidecar(testCluster, testBackupConfig, podSpec, "full-recovery", nil)).
+			Expect(reconcilePodSpecWithPluginSidecar(testCluster, testBackupConfig, podSpec, "full-recovery", common.GetSidecarImage(testCluster, viper.GetString("cnpg-i-pg-sidecar-image")), nil)).
 				To(Succeed())
 			Expect(podSpec.InitContainers).To(HaveLen(1))
 			Expect(podSpec.InitContainers[0].StartupProbe).NotTo(BeNil())
@@ -797,7 +797,7 @@ echo 'unknown command "healthcheck" for "cnpg-plugin-wal-g"'; exit 1`, 0, ""),
 			cluster.Spec.Plugins[0].Parameters["sidecarRestartPolicy"] = "unset"
 
 			podSpec := newPodSpec()
-			Expect(reconcilePodSpecWithPluginSidecar(cluster, testBackupConfig, podSpec, "postgres", nil)).To(Succeed())
+			Expect(reconcilePodSpecWithPluginSidecar(cluster, testBackupConfig, podSpec, "postgres", common.GetSidecarImage(cluster, viper.GetString("cnpg-i-pg-sidecar-image")), nil)).To(Succeed())
 
 			Expect(podSpec.InitContainers).To(HaveLen(1))
 			Expect(podSpec.InitContainers[0].RestartPolicy).To(BeNil())
